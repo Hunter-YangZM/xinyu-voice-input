@@ -584,6 +584,7 @@ class BusinessVoice(tk.Tk):
         self.rec = False
         self.state_ = "idle"     # idle | recording | working
         self.auto_copy = bool(self.settings.get("auto_copy", True))
+        self.save_audio = bool(self.settings.get("save_audio", False))
         self.device_idx = 0
         self.popup = []
         self.wave = []
@@ -1440,8 +1441,14 @@ class BusinessVoice(tk.Tk):
                                                 text='语言：%s ▾' % self._lang_name(),
                                                 fill=INK2, font=(*FONT, 10), tags='langbtn')
             c.tag_bind('langbtn', '<Button-1>', lambda e: self._show_langs(e))
+            self.ids['savebtn'] = c.create_text(_bx1 + _bw + S(124), 77, anchor='w',
+                                                text='保存录音：%s' % ('开' if self.save_audio else '关'),
+                                                fill=(BRAND if self.save_audio else INK2),
+                                                font=(*FONT, 10), tags='savebtn')
+            c.tag_bind('savebtn', '<Button-1>', lambda e: self._toggle_save_audio())
         else:
             self.ids.pop('langbtn', None)
+            self.ids.pop('savebtn', None)
 
         # 复选框（靠主区右边；太窄就不画它了，省得和按钮打挤）
         if avail >= 640:
@@ -1470,6 +1477,22 @@ class BusinessVoice(tk.Tk):
         except Exception:
             pass
         self._status('自动复制到剪贴板：' + ('已开启' if self.auto_copy else '已关闭'))
+
+    def _toggle_save_audio(self):
+        """保存最近录音（wav）开关：开了之后每次录音存到 录音\rec_年月日_时分秒.wav，关就啥也不写"""
+        self.save_audio = not self.save_audio
+        try:
+            self.c.itemconfig(self.ids['savebtn'],
+                              text='保存录音：%s' % ('开' if self.save_audio else '关'),
+                              fill=(BRAND if self.save_audio else INK2))
+        except Exception:
+            pass
+        try:
+            self.settings["save_audio"] = self.save_audio
+            save_settings(self.settings)
+        except Exception:
+            pass
+        self._status('保存录音：' + ('已开启（存到 录音\\ 文件夹）' if self.save_audio else '已关闭'))
 
     def _lang_name(self):
         for c, n in LANG_OPTIONS:
@@ -2245,6 +2268,10 @@ class BusinessVoice(tk.Tk):
     def _work(self, audio, sr, rms):
         t0 = time.time()
         try:
+            self._save_rec_audio(audio, sr)
+        except Exception:
+            pass
+        try:
             text = transcribe(audio, sr)
             secs = time.time() - t0
             if not text or not _PUNCT_RE.sub("", text):
@@ -2256,6 +2283,20 @@ class BusinessVoice(tk.Tk):
         finally:
             # 这一轮说完：放掉显卡显存池重建识别器（回到刚启动时的占用，后台做不卡界面）
             threading.Thread(target=recycle_recognizer, daemon=True).start()
+
+    def _save_rec_audio(self, audio, sr):
+        """保存录音 开关开着才存：存到 BASE_DIR\\录音\\rec_YYYYmmdd_HHMMSS.wav"""
+        if not getattr(self, "save_audio", False):
+            return None
+        try:
+            import soundfile as sf
+            d = os.path.join(BASE_DIR, "录音")
+            os.makedirs(d, exist_ok=True)
+            fn = os.path.join(d, time.strftime("rec_%Y%m%d_%H%M%S") + ".wav")
+            sf.write(fn, np.asarray(audio, dtype=np.float32), int(sr), subtype="FLOAT")
+            return fn
+        except Exception:
+            return None
 
     def _show_result(self, text, secs):
         try:
