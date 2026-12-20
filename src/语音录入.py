@@ -56,15 +56,28 @@ DRAFT_PATH = os.path.join(BASE_DIR, "草稿.txt")         # 当前输入框自�
 VERSION = "0.1.3"
 SR = 16000
 
-# 消息/意见反馈服务：服务器地址不写进源码（也绝不进仓库）——放程序同目录的「服务器.json」里：
-#     {"base": "http://host:port/vi"}
-# 没有这个文件就不联网（本地识别/复制/词库/对话记录等全部不受影响）
+# 消息/意见反馈服务（公告 + 意见与建议）：
+#   地址不写进公开源码/仓库 —— 打包时构建脚本把地址混淆后写进下面 _VI_B64（发布包里没有明文地址）；
+#   本机开发也可以放同目录「服务器.json」（{"base": "..."}，不进 git）。两者都没有就不联网。
+_VI_B64 = ""
+
+
+def _vi_dec(s):
+    try:
+        return bytes(b ^ 0x5A for b in base64.b64decode(s)).decode("utf-8").strip().rstrip("/")
+    except Exception:
+        return ""
+
+
 def _load_vi_base():
     try:
         with open(os.path.join(BASE_DIR, "服务器.json"), encoding="utf-8") as f:
-            return str(json.load(f).get("base") or "").strip().rstrip("/")
+            v = str(json.load(f).get("base") or "").strip().rstrip("/")
+            if v:
+                return v
     except Exception:
-        return ""
+        pass
+    return _vi_dec(_VI_B64)
 
 
 VI_BASE = _load_vi_base()
