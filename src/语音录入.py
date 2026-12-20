@@ -1,0 +1,2735 @@
+# -*- coding: utf-8 -*-
+# 心屿·语音录入 (Xinyu Voice Input) — 本地离线语音转文字
+# Copyright (c) 2026 Hunter-YangZM — MIT License（见 LICENSE：再分发必须保留版权声明与署名）
+"""
+语音录入 · 时尚商务风（tkinter 自绘界面）
+================================================
+界面取自 design/时尚商务风/语音录入（时尚商务风）_tkinter.py（元宝设计），
+接回真功能：本地 SenseVoice-Small（全精度 fp32，sherpa-onnx，优先显卡 cuda）
+- 点「● 开始说话」或 Ctrl+空格：录音（说话时灰字实时预览）
+- 再按一次：整段识别出黑字定稿 -> 自动复制到剪贴板
+- 词库：错的写法 -> 对的写法（手动加/删；标点不纠，交给模型）
+- A-/A+ 字号；自动复制；拖动顶部标题栏移动窗口；右上 −/× 窗口按钮
+"""
+import os
+import sys
+import time
+import base64
+import threading
+import queue
+import traceback
+import json
+import re
+import math
+import random
+import urllib.request
+
+import numpy as np
+import tkinter as tk
+import tkinter.font as tkfont
+
+# 显卡加速：把 pip 装的 nvidia-* 运行库 DLL 目录加进搜索路径（缺了会退回 CPU）
+try:
+    import sysconfig as _sc
+    _sp = _sc.get_paths().get("purelib") or ""
+    for _sub in ("cublas", "cudnn", "cuda_runtime", "cuda_nvrtc", "cufft", "nvjitlink"):
+        _p = os.path.join(_sp, "nvidia", _sub, "bin")
+        if os.path.isdir(_p):
+            try:
+                os.add_dll_directory(_p)
+            except Exception:
+                pass
+            os.environ["PATH"] = _p + os.pathsep + os.environ.get("PATH", "")
+except Exception:
+    pass
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MODEL_DIR = os.path.join(BASE_DIR, "models")
+MODEL_INT8 = os.path.join(MODEL_DIR, "model.int8.onnx")
+MODEL_FP32 = os.path.join(MODEL_DIR, "model.onnx")
+MODEL = MODEL_FP32 if os.path.isfile(MODEL_FP32) else MODEL_INT8   # 全精度 fp32 优先（准度第一）
+TOKENS = os.path.join(MODEL_DIR, "tokens.txt")
+SETTINGS_PATH = os.path.join(BASE_DIR, "设置.json")
+DICT_PATH = os.path.join(BASE_DIR, "词库_纠错.json")
+CONVOS_PATH = os.path.join(BASE_DIR, "对话记录.json")   # 对话记录（发送时落盘）
+DRAFT_PATH = os.path.join(BASE_DIR, "草稿.txt")         # 当前输入框自动保存的草稿（意外中断保护）
+VERSION = "0.1.3"
+SR = 16000
+
+# 消息/意见反馈服务：服务器地址不写进源码（也绝不进仓库）——放程序同目录的「服务器.json」里：
+#     {"base": "http://host:port/vi"}
+# 没有这个文件就不联网（本地识别/复制/词库/对话记录等全部不受影响）
+def _load_vi_base():
+    try:
+        with open(os.path.join(BASE_DIR, "服务器.json"), encoding="utf-8") as f:
+            return str(json.load(f).get("base") or "").strip().rstrip("/")
+    except Exception:
+        return ""
+
+
+VI_BASE = _load_vi_base()
+NOTIFY_URL = (VI_BASE + "/notify") if VI_BASE else ""
+FEEDBACK_URL = (VI_BASE + "/feedback") if VI_BASE else ""
+NOTIFY_DEFAULT = "完全本地运行 —— 用着顺手？想要新功能 / 有建议，点左下角「意见与建议」告诉我们，也许下个版本就有 ~"
+
+
+def _http_json(url, payload=None, timeout=4):
+    data = None
+    headers = {"User-Agent": "voiceinput/0.1.3"}
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+_rec = None
+_rec_lock = threading.Lock()
+_decode_lock = threading.Lock()
+
+_PUNCT_RE = re.compile(r"[\s。，、！？!?,.\\-…~—;；:：\"'“”‘’()（）]+")
+_PUNCT_SET = set("。，、！？!?,.;；:：…—~-·\"'“”‘’()（）【】[]{}<>《》\n\r\t 　")
+
+
+def _has_punct(s):
+    """含标点/空白 -> 这种规则不参与纠错（标点交给模型自己判断）"""
+    return any(ch in _PUNCT_SET for ch in s)
+
+
+# 内置种子词（没词库文件时用这些起底）
+SEED_RULES = [
+    ["欧卡", "Ollama"], ["欧拉玛", "Ollama"], ["欧拉马", "Ollama"],
+    ["迪普西克", "DeepSeek"], ["迪普斯克", "DeepSeek"], ["底普西克", "DeepSeek"],
+    ["克劳德", "Claude"], ["吉皮提", "GPT"], ["艾皮艾", "API"], ["吉皮优", "GPU"],
+    ["托肯", "token"], ["赫密斯", "Hermes"], ["威斯珀", "Whisper"],
+    ["吉特哈勃", "GitHub"], ["多克尔", "Docker"], ["林纳克斯", "Linux"],
+    ["派森", "Python"], ["温豆斯", "Windows"],
+]
+
+
+# ---------------- 配置 / 词库 ----------------
+def load_settings():
+    try:
+        with open(SETTINGS_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_settings(d):
+    try:
+        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+def load_rules():
+    try:
+        with open(DICT_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        out = []
+        for it in d.get("规则", []):
+            if isinstance(it, (list, tuple)) and len(it) == 2 and it[0] and it[1]:
+                a_, b_ = str(it[0]), str(it[1])
+                if a_ == b_:
+                    continue
+                out.append([a_, b_])
+        if int(d.get("种子版本", 0)) < 1:
+            have = {tuple(x) for x in out}
+            for s in SEED_RULES:
+                if tuple(s) not in have:
+                    out.append(list(s))
+            save_rules(out)
+        return out
+    except Exception:
+        return [list(x) for x in SEED_RULES]
+
+
+def save_rules(rules):
+    try:
+        with open(DICT_PATH, "w", encoding="utf-8") as f:
+            json.dump({"说明": "每条规则 [错的写法, 对的写法]；任意字符都行（含标点/数字/单字）。",
+                       "种子版本": 1, "规则": rules}, f, ensure_ascii=False, indent=1)
+        return True
+    except Exception:
+        return False
+
+
+def load_convos():
+    """读对话记录：返回 (对话列表, 当前对话 id)"""
+    try:
+        with open(CONVOS_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        convs = []
+        for c in d.get("对话", []):
+            if isinstance(c, dict) and c.get("id") is not None and c.get("内容") is not None:
+                convs.append({"id": int(c.get("id")), "标题": str(c.get("标题") or ""),
+                              "时间": str(c.get("时间") or ""), "内容": str(c.get("内容") or "")})
+        cur = d.get("当前")
+        try:
+            cur = int(cur) if cur is not None else None
+        except Exception:
+            cur = None
+        return convs, cur
+    except Exception:
+        return [], None
+
+
+def save_convos(convos, cur_id):
+    try:
+        with open(CONVOS_PATH, "w", encoding="utf-8") as f:
+            json.dump({"当前": cur_id, "对话": convos}, f, ensure_ascii=False, indent=1)
+        return True
+    except Exception:
+        return False
+
+
+def apply_corrections(text, rules):
+    """按词库把错的写法换成对的写法（长的规则优先）"""
+    if not text or not rules:
+        return text
+    for a, b in sorted(rules, key=lambda x: -len(x[0])):
+        if a and a in text:
+            text = text.replace(a, b)
+    return text
+
+
+# ---------------- 识别 ----------------
+CUDA_CONF = os.path.join(BASE_DIR, "cuda.conf")   # 显卡显存池策略：只按需扩、不翻倍扩
+CHUNK_SEC = 20.0    # 单次喂给模型的最长音频（秒）= sherpa-onnx 官方 silero-VAD 默认 max_speech_duration
+VAD_MODEL = os.path.join(MODEL_DIR, "silero_vad.onnx")
+
+
+def _cuda_provider():
+    """显卡 provider 串：带 arena_extend_strategy=kSameAsRequested 配置（默认翻倍扩→跳 1G 级）；
+    配置文件写不出来就退回纯 cuda（配置路径不存在时 sherpa 会直接退出，所以先确保文件在）"""
+    try:
+        if not os.path.isfile(CUDA_CONF):
+            with open(CUDA_CONF, "w", encoding="utf-8") as f:
+                f.write("arena_extend_strategy=kSameAsRequested\n")
+        if os.path.isfile(CUDA_CONF):
+            return "cuda:" + CUDA_CONF
+    except Exception:
+        pass
+    return "cuda"
+
+
+def get_recognizer():
+    """懒加载识别器（厂家默认参数）——优先显卡 cuda，不行自动退回 CPU"""
+    global _rec
+    with _rec_lock:
+        if _rec is None:
+            import sherpa_onnx
+            kw = dict(model=MODEL, tokens=TOKENS, num_threads=4, use_itn=True, language="zh")
+            try:
+                _rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(provider=_cuda_provider(), **kw)
+            except Exception:
+                _rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(provider="cpu", **kw)
+        return _rec
+
+
+def _vad_blocks(audio, sr, max_sec=CHUNK_SEC):
+    """VAD 按语音段/停顿切长音频，相邻语音段归并成 ≤max_sec 的块（与语言、语速无关）；
+    切不出（VAD 缺/没检出语音）返回 None"""
+    try:
+        import sherpa_onnx
+        cfg = sherpa_onnx.VadModelConfig()
+        cfg.silero_vad.model = VAD_MODEL
+        cfg.silero_vad.threshold = 0.5
+        cfg.silero_vad.min_silence_duration = 0.25
+        cfg.silero_vad.min_speech_duration = 0.25
+        cfg.silero_vad.max_speech_duration = float(max_sec)
+        cfg.silero_vad.window_size = 512
+        vad = sherpa_onnx.VoiceActivityDetector(
+            cfg, buffer_size_in_seconds=max(30.0, len(audio) / float(sr) + 5.0))
+        segs = []
+        step = max(1, int(0.1 * sr))
+        for i in range(0, len(audio), step):
+            vad.accept_waveform(audio[i:i + step])
+            while not vad.empty():
+                seg = vad.front
+                segs.append((int(seg.start), int(seg.start) + len(seg.samples)))
+                vad.pop()
+        vad.flush()
+        while not vad.empty():
+            seg = vad.front
+            segs.append((int(seg.start), int(seg.start) + len(seg.samples)))
+            vad.pop()
+        if not segs:
+            return []          # VAD 跑通了但没检出一句语音 → 不硬切去猜（上层返回空 = 没听清）
+        m = int(max_sec * sr)
+        blocks = []
+        st, en = segs[0]
+        for s2, e2 in segs[1:]:
+            if e2 - st <= m:
+                en = e2
+            else:
+                blocks.append(audio[st:en])
+                st, en = s2, e2
+        blocks.append(audio[st:en])
+        blocks = [b for b in blocks if len(b) > 0]
+        return blocks
+    except Exception:
+        return None
+
+
+def _split_audio(audio, sr, max_sec=CHUNK_SEC):
+    """切段（每段 ≤ max_sec）：优先 VAD 按停顿切；没有 VAD 时退回在区间最安静处硬切"""
+    n = len(audio)
+    m = int(max_sec * sr)
+    if n <= m or m <= 0:
+        return [audio]
+    b = _vad_blocks(audio, sr, max_sec)
+    if b is not None:
+        return b
+    segs = []
+    i = 0
+    k = max(1, int(0.02 * sr))
+    while n - i > m:
+        lo, hi = i + int(m * 0.6), i + m
+        e = np.convolve(np.abs(audio[lo:hi]), np.ones(k) / k, mode='same')
+        cut = lo + int(np.argmin(e))
+        if cut <= i:
+            cut = hi
+        segs.append(audio[i:cut])
+        i = cut
+    if i < n:
+        segs.append(audio[i:])
+    return segs
+
+
+def transcribe(audio, sr):
+    with _decode_lock:
+        rec = get_recognizer()
+        parts = []
+        for seg in _split_audio(audio, sr):
+            if len(seg) == 0:
+                continue
+            stream = rec.create_stream()
+            stream.accept_waveform(sr, np.asarray(seg, dtype=np.float32))
+            rec.decode_stream(stream)
+            t = stream.result.text.strip()
+            if t:
+                parts.append(t)
+        return ''.join(parts)
+
+
+def recycle_recognizer():
+    """一轮说完：把识别器连同显卡显存池一起放掉、再重建 → 回到刚启动时的占用
+    （onnxruntime 的 CUDA 显存池只涨不收，只有销毁 session 才放得掉）"""
+    global _rec
+    with _decode_lock:
+        try:
+            _rec = None
+            import gc
+            gc.collect()
+            gc.collect()
+            get_recognizer()
+        except Exception:
+            pass
+
+
+class Recorder:
+    def __init__(self):
+        self.stream = None
+        self.chunks = []
+        self.sr = SR
+        self.level = 0.0
+        self.channels = 1
+
+    def start(self, device=None):
+        import sounddevice as sd
+        self.chunks = []
+        self.sr = SR
+        self.level = 0.0
+        self.channels = 1
+        try:
+            if device is not None:
+                nm = str(sd.query_devices(device).get("name", ""))
+                if ('立体声混音' in nm or 'stereo mix' in nm.lower()
+                        or 'what u hear' in nm.lower() or 'loopback' in nm.lower()):
+                    self.channels = 2       # 内录（立体声混音）必须 2 声道才有数据
+        except Exception:
+            pass
+        try:
+            self.stream = sd.InputStream(samplerate=SR, channels=self.channels, dtype="float32",
+                                         device=device, callback=self._cb)
+            self.stream.start()
+        except Exception:
+            info = sd.query_devices(device if device is not None else sd.default.device[0], "input")
+            self.sr = int(info.get("default_samplerate") or 48000)
+            self.stream = sd.InputStream(samplerate=self.sr, channels=self.channels, dtype="float32",
+                                         device=device, callback=self._cb)
+            self.stream.start()
+
+    def _cb(self, indata, frames, time_info, status):
+        if indata.shape[1] == 1:
+            x = indata[:, 0].copy()
+        else:
+            x = indata.mean(axis=1).astype("float32")
+        self.chunks.append(x)
+        self.level = float(np.sqrt(np.mean(x ** 2)))
+
+    def snapshot(self):
+        """给实时预览用的快照（不打断录音）"""
+        if not self.chunks:
+            return None, self.sr
+        return np.concatenate(self.chunks), self.sr
+
+    def stop(self):
+        if self.stream is not None:
+            try:
+                self.stream.stop()
+                self.stream.close()
+            except Exception:
+                pass
+            self.stream = None
+        if not self.chunks:
+            return None, self.sr
+        return np.concatenate(self.chunks), self.sr
+
+
+# =====================================================================
+#  界面（时尚商务风 —— 元宝设计稿）
+# =====================================================================
+W, H = 1220, 620       # 默认尺寸（=逻辑设计尺寸 LOGW×LOGH，按比例缩放）
+LOGW, LOGH = 1220, 620
+SW = 236               # 左侧对话栏宽
+MINW, MINH = 700, 500
+
+INK      = '#1A2536'
+INK2     = '#5F6B7E'
+INK3     = '#98A3B4'
+INK4     = '#B9C2D0'
+LINE     = '#E3E8F0'
+SOFT     = '#EEF1F6'
+BRAND    = '#1E3A5F'
+BRAND_L  = '#2A4A75'
+SOFTB    = '#EDF2F9'
+ACCENT   = '#C2453B'
+ACCENT_L = '#D0554B'
+WHITE    = '#FFFFFF'
+
+FONT   = ('Microsoft YaHei',)
+F_MONO = ('Consolas',)
+
+
+def _corner_polys(W_, H_, r, seg=24):
+    """四个角外侧区域（用来涂透明色，配合窗口 -transparentcolor → 真圆角）
+    圆心跟 _edges 的圆角边框完全一致：边框框住 (1,1)-(W-2,H-2) 半径 r"""
+    out = []
+    cx, cy = 1 + r, 1 + r                              # 左上
+    pts = [(0, 0)]
+    for i in range(seg + 1):
+        a = math.radians(270 - 90 * i / seg)
+        pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    out.append(pts)
+    cx, cy = W_ - 2 - r, 1 + r                          # 右上
+    pts = [(W_, 0)]
+    for i in range(seg + 1):
+        a = math.radians(270 + 90 * i / seg)
+        pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    out.append(pts)
+    cx, cy = W_ - 2 - r, H_ - 2 - r                     # 右下
+    pts = [(W_, H_)]
+    for i in range(seg + 1):
+        a = math.radians(90 * i / seg)
+        pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    out.append(pts)
+    cx, cy = 1 + r, H_ - 2 - r                          # 左下
+    pts = [(0, H_)]
+    for i in range(seg + 1):
+        a = math.radians(90 + 90 * i / seg)
+        pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    out.append(pts)
+    return out
+
+
+class BusinessVoice(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        global FONT, F_MONO
+        fam = set(tkfont.families(self))
+        FONT = (next((f for f in ['Microsoft YaHei', 'WenQuanYi Micro Hei',
+                                  'Noto Sans CJK SC', 'PingFang SC', 'SimHei']
+                      if f in fam), 'TkDefaultFont'),)
+        F_MONO = (next((f for f in ['Consolas', 'DejaVu Sans Mono', 'Courier New']
+                        if f in fam), 'TkFixedFont'),)
+        self.title("语音录入")
+        try:
+            _ico = os.path.join(BASE_DIR, "语音录入.ico")
+            if os.path.isfile(_ico):
+                self.iconbitmap(_ico)
+        except Exception:
+            pass
+        self.overrideredirect(True)
+        self.W, self.H = W, H
+        self.side_open = True
+        self.sidew = SW
+        self._edge = ''
+        self._resizing = False
+        self._live_job = None
+        self._maximized = False
+        self._normal = None
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry(f'{self.W}x{self.H}+{(sw - self.W) // 2}+{(sh - self.H) // 2}')
+        self.c = tk.Canvas(self, width=self.W, height=self.H, bd=0,
+                           highlightthickness=0, bg='#F7F9FC')
+        self.c.pack()
+
+        # ---- 数据 / 状态 ----
+        self.settings = load_settings()
+        self.font_size = int(self.settings.get("font_size", 13))
+        self.rules = load_rules()
+        self.convos, _cur = load_convos()
+        self.cur_id = _cur if any(c["id"] == _cur for c in self.convos) else None
+        self.cur_page = 0
+        self._page_size = 8
+        self._force_new = False     # 刚录了新内容 → 下一次发送必须新增一条记录
+        self._draft_job = None
+        self._pop = None
+        self._was_min = False
+        self._minimizing = False
+        self.notify_text = ''
+        self.notify_list = []
+        self._prev_text = None
+        self._fix_pop = None
+        self._fix_job = None
+        self._burst_base = None
+        self._last_text = None
+        self._last_key_t = 0.0
+        self._sel_repl = None
+        self._sel_off = None
+        self._sel_active = False
+        self._fix_toast_job = None
+        self._notify_idx = 0
+        self._notify_t = 0.0
+        self.rec = False
+        self.state_ = "idle"     # idle | recording | working
+        self.auto_copy = bool(self.settings.get("auto_copy", True))
+        self.device_idx = 0
+        self.popup = []
+        self.wave = []
+        self.ids = {}
+        self.ui_q = queue.Queue()
+        self.recorder = Recorder()
+        self._preview_busy = False
+        self._rec_t0 = 0.0
+        self._copy_job = None
+        self._load_devices()
+
+        self._build_all()
+        self._make_tb_proxy()
+        self._status("正在加载本地模型…", INK2)
+        self._bind_keys()
+        # 拖边改窗口大小 + F11 全屏(最大化)
+        self.c.bind('<Motion>', self._on_motion)
+        self.c.bind('<Button-1>', self._on_edge_press, add='+')
+        self.c.bind('<B1-Motion>', self._on_edge_drag, add='+')
+        self.c.bind('<ButtonRelease-1>', self._on_edge_release, add='+')
+        self.bind('<F11>', lambda e: self._toggle_max())
+        self.bind('<Map>', self._on_map)
+        self._tick()
+        self._laser_loop()
+        self._poll()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        threading.Thread(target=self._preload, daemon=True).start()
+        threading.Thread(target=self._hotkey_thread, daemon=True).start()
+        threading.Thread(target=self._notify_loop, daemon=True).start()
+
+    def _notify_loop(self):
+        """每 60 秒取一次服务器公告（通知栏，支持多条）；没配服务器就不联网"""
+        if not NOTIFY_URL:
+            return
+        while True:
+            try:
+                d = _http_json(NOTIFY_URL, timeout=4)
+                if isinstance(d, dict):
+                    lst = d.get("texts")
+                    if not isinstance(lst, list) or not lst:
+                        t = (d.get("text") or "").strip()
+                        lst = [t] if t else []
+                    lst = [str(x).strip() for x in lst if str(x).strip()]
+                    if lst:
+                        self.ui_q.put(("notify", lst))
+            except Exception:
+                pass
+            time.sleep(60)
+
+    def _hotkey_thread(self):
+        """全局 Ctrl+空格（窗口没焦点时也能开始/停止录音）"""
+        try:
+            import ctypes
+            from ctypes import wintypes
+            u = ctypes.windll.user32
+            if not u.RegisterHotKey(None, 0x51A1, 0x0001, 0x20):   # MOD_ALT + VK_SPACE（Alt+空格）
+                return
+            msg = wintypes.MSG()
+            while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == 0x0312:                            # WM_HOTKEY
+                    self.ui_q.put(("hotkey",))
+        except Exception:
+            pass
+
+    def _run_build(self):
+        """按当前 W/H 搭界面：控件尺寸固定（字不缩不影响阅读），只有中间转写框跟着窗口伸缩"""
+        self._paper(); self._titlebar(); self._topbar(); self._panel()
+        self._bottom(); self._sidebar(); self._edges()
+        self._zkx, self._zky = 1.0, 1.0
+        self._rdW, self._rdH = self.W, self.H
+        try:
+            self.c.config(width=self.W, height=self.H)
+        except Exception:
+            pass
+
+    def _zoom_apply(self):
+        """把逻辑尺寸下搭好的画布（含文字字号、内嵌窗口）缩放/放大到当前 W×H"""
+        c = self.c
+        kx = self.W / float(LOGW)
+        ky = self.H / float(LOGH)
+        self._zkx, self._zky = kx, ky
+        try:
+            c.config(width=self.W, height=self.H)
+        except Exception:
+            pass
+        self._rdW, self._rdH = self.W, self.H
+        try:
+            self._status_font = tkfont.Font(family=FONT[0], size=-max(9, int(round(12 * kx))))
+        except Exception:
+            pass
+        if abs(kx - 1.0) < 1e-4 and abs(ky - 1.0) < 1e-4:
+            return
+        try:
+            c.scale('all', 0, 0, kx, ky)
+        except Exception:
+            pass
+        # 文字字号跟着缩放（转成像素字号）
+        for it in c.find_all():
+            try:
+                if c.type(it) != 'text':
+                    continue
+                f = c.itemcget(it, 'font')
+                ft = tkfont.Font(font=f)
+                a = ft.actual()
+                sz = a.get('size', 10)
+                if sz < 0:
+                    sz = -sz
+                nsz = max(6, int(round(sz * kx)))
+                fam = a.get('family') or FONT[0]
+                spec = [fam, -nsz]
+                if a.get('weight') == 'bold':
+                    spec.append('bold')
+                if a.get('slant') == 'italic':
+                    spec.append('italic')
+                c.itemconfig(it, font=tuple(spec))
+            except Exception:
+                pass
+        # 内嵌窗口（Text / 通知栏 Canvas）尺寸跟着缩放
+        if getattr(self, '_text_win_item', None):
+            try:
+                c.itemconfigure(self._text_win_item,
+                                width=max(60, int(self._text_win_w * kx)),
+                                height=max(40, int(self._text_win_h * ky)))
+            except Exception:
+                pass
+        if getattr(self, '_notify_win_item', None):
+            try:
+                nw = max(40, int(self._notify_win_w * kx))
+                nh = max(14, int(self._notify_win_h * ky))
+                c.itemconfigure(self._notify_win_item, width=nw, height=nh)
+                if getattr(self, '_notify_cv', None) is not None:
+                    self._notify_cv.config(width=nw, height=nh)
+            except Exception:
+                pass
+        try:
+            self.text.config(font=(*FONT, -max(8, int(round(12 * kx)))))
+        except Exception:
+            pass
+        self._rdW, self._rdH = self.W, self.H
+
+    def _build_all(self):
+        self._run_build()
+        if self.cur_id is not None:
+            self._load_cur_conv()
+        # 意外中断保护：上次没发送的内容（草稿）还在框里 → 接着用（不进对话记录）
+        try:
+            if os.path.isfile(DRAFT_PATH):
+                with open(DRAFT_PATH, encoding='utf-8') as f:
+                    _d = f.read()
+                if _d.strip():
+                    self.cur_id = None
+                    self.text.delete('1.0', 'end')
+                    self.text.insert('1.0', _d)
+                    self._update_stats()
+        except Exception:
+            pass
+        self.set_state(self.state_ == "recording")
+        self.after(10, self._apply_round_region)
+
+    def _rebuild_ui(self):
+        """窗口尺寸变了：按新 W/H 重画一遍（保留文字 / 当前对话）"""
+        try:
+            content = self.text.get('1.0', 'end-1c')
+            cursor = self.text.index('insert')
+        except Exception:
+            content, cursor = '', '1.0'
+        try:
+            self.c.delete('all')
+        except Exception:
+            pass
+        try:
+            self.text.destroy()
+        except Exception:
+            pass
+        self.popup = []
+        self.wave = []
+        self._run_build()
+        try:
+            self.text.insert('1.0', content)
+            self.text.mark_set('insert', cursor)
+        except Exception:
+            pass
+        self.set_state(self.state_ == "recording")
+        self._update_stats()
+        self.after(10, self._apply_round_region)
+
+    # ---------- 窗口缩放 / 最大化 ----------
+    def _on_motion(self, e):
+        if self._resizing:
+            return
+        edge = ''
+        if e.y <= 6:
+            edge += 'n'
+        elif e.y >= self.H - 7:
+            edge += 's'
+        if e.x <= 6:
+            edge += 'w'
+        elif e.x >= self.W - 7:
+            edge += 'e'
+        if edge != self._edge:
+            self._edge = edge
+            cur = {'n': 'sb_v_double_arrow', 's': 'sb_v_double_arrow',
+                   'e': 'sb_h_double_arrow', 'w': 'sb_h_double_arrow',
+                   'nw': 'size_nw_se', 'se': 'size_nw_se',
+                   'ne': 'size_ne_sw', 'sw': 'size_ne_sw'}.get(edge, '')
+            try:
+                self.c.config(cursor=cur)
+            except Exception:
+                pass
+
+    def _on_edge_press(self, e):
+        # 不依赖先前的 <Motion>：按下时自己再判一次边（鼠标瞬移到边角再点也能中）
+        edge = ''
+        if e.y <= 6:
+            edge += 'n'
+        elif e.y >= self.H - 7:
+            edge += 's'
+        if e.x <= 6:
+            edge += 'w'
+        elif e.x >= self.W - 7:
+            edge += 'e'
+        if not edge or self.state_ == "recording":
+            return
+        self._edge = edge
+        self._resizing = True
+        self._rx, self._ry = e.x_root, e.y_root
+        self._rw, self._rh = self.W, self.H
+        self._wx, self._wy = self.winfo_x(), self.winfo_y()
+
+    def _on_edge_drag(self, e):
+        if not self._resizing:
+            return
+        dx, dy = e.x_root - self._rx, e.y_root - self._ry
+        nw, nh, nx, ny = self._rw, self._rh, self._wx, self._wy
+        if 'e' in self._edge:
+            nw = max(MINW, self._rw + dx)
+        if 's' in self._edge:
+            nh = max(MINH, self._rh + dy)
+        if 'w' in self._edge:
+            nw = max(MINW, self._rw - dx)
+            nx = self._wx + (self._rw - nw)
+        if 'n' in self._edge:
+            nh = max(MINH, self._rh - dy)
+            ny = self._wy + (self._rh - nh)
+        self.W, self.H = nw, nh
+        self.geometry(f'{nw}x{nh}+{nx}+{ny}')
+        if getattr(self, '_live_job', None) is None:
+            try:
+                self._live_job = self.after(30, self._live_resize)
+            except Exception:
+                pass
+
+    def _live_resize(self):
+        self._live_job = None
+        try:
+            self._rebuild_ui()
+        except Exception:
+            pass
+
+    def _drag_scale_apply(self, nw, nh):
+        """拖动过程中不重建（不闪）：把现有画布整体按比例缩放到新尺寸，松手后再 crisp 重排"""
+        try:
+            ow = max(1, getattr(self, '_rdW', nw))
+            oh = max(1, getattr(self, '_rdH', nh))
+            sx, sy = nw / float(ow), nh / float(oh)
+            if abs(sx - 1.0) < 1e-4 and abs(sy - 1.0) < 1e-4:
+                return
+            c = self.c
+            c.scale('all', 0, 0, sx, sy)
+            c.config(width=nw, height=nh)
+            self._rdW, self._rdH = nw, nh
+            try:
+                if getattr(self, '_text_win_item', None):
+                    w0 = float(c.itemcget(self._text_win_item, 'width') or 100)
+                    h0 = float(c.itemcget(self._text_win_item, 'height') or 100)
+                    c.itemconfigure(self._text_win_item, width=max(20, int(w0 * sx)),
+                                    height=max(20, int(h0 * sy)))
+                if getattr(self, '_notify_win_item', None):
+                    w0 = float(c.itemcget(self._notify_win_item, 'width') or 40)
+                    h0 = float(c.itemcget(self._notify_win_item, 'height') or 20)
+                    nw2, nh2 = max(20, int(w0 * sx)), max(10, int(h0 * sy))
+                    c.itemconfigure(self._notify_win_item, width=nw2, height=nh2)
+                    if getattr(self, '_notify_cv', None) is not None:
+                        self._notify_cv.config(width=nw2, height=nh2)
+            except Exception:
+                pass
+            self._zkx = getattr(self, '_zkx', 1.0) * sx
+            self._zky = getattr(self, '_zky', 1.0) * sy
+        except Exception:
+            pass
+
+    def _on_edge_release(self, e):
+        if not self._resizing:
+            return
+        self._resizing = False
+        try:
+            if getattr(self, '_live_job', None) is not None:
+                self.after_cancel(self._live_job)
+                self._live_job = None
+        except Exception:
+            pass
+        self._rebuild_ui()
+
+    def _toggle_max(self):
+        """□ / F11：在窗口尺寸与整个屏幕之间切换"""
+        if self._maximized and self._normal:
+            self.W, self.H, gx, gy = self._normal
+            self._maximized = False
+            self.geometry(f'{self.W}x{self.H}+{gx}+{gy}')
+        else:
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            self._normal = (self.W, self.H, self.winfo_x(), self.winfo_y())
+            self._maximized = True
+            self.W, self.H = sw, sh
+            self.geometry(f'{sw}x{sh}+0+0')
+        self.after(60, self._rebuild_ui)
+
+    def _toggle_side(self):
+        """收起 / 展开左侧“新建对话 + 对话记录”栏（窗口宽度跟着 -236 / +236）"""
+        self.side_open = not self.side_open
+        x, y = self.winfo_x(), self.winfo_y()
+        if self._maximized:
+            self.sidew = SW if self.side_open else 0
+            self._rebuild_ui()
+            return
+        if self.side_open:
+            self.sidew = SW
+            self.W = min(self.winfo_screenwidth(), self.W + SW)
+        else:
+            self.sidew = 0
+            self.W = max(MINW, self.W - SW)
+        self.geometry(f'{self.W}x{self.H}+{x}+{y}')
+        self._rebuild_ui()
+
+    # ---------- 圆角基础 ----------
+    @staticmethod
+    def _round_path(x1, y1, x2, y2, r, seg=5):
+        r = min(r, (x2 - x1) / 2, (y2 - y1) / 2)
+        pts = []
+        for cx, cy, a0, a1 in [(x1 + r, y1 + r, 180, 270),
+                              (x2 - r, y1 + r, 270, 360),
+                              (x2 - r, y2 - r, 0, 90),
+                              (x1 + r, y2 - r, 90, 180)]:
+            for i in range(seg + 1):
+                a = math.radians(a0 + (a1 - a0) * i / seg)
+                pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+        return pts
+
+    def _rrect(self, x1, y1, x2, y2, r=7, **kw):
+        return self.c.create_polygon([v for p in self._round_path(x1, y1, x2, y2, r)
+                                     for v in p], **kw)
+
+    def _button(self, tag, x1, y1, x2, y2, label, kind='tool', cmd=None, r=7):
+        """圆角按钮：极淡阴影线 + 细边 + 白渐变近似 + 文字"""
+        edge = BRAND if kind == 'primary' else LINE
+        fill = BRAND if kind == 'primary' else '#FCFDFE'
+        fg = '#FFFFFF' if kind == 'primary' else '#35435A'
+        self._rrect(x1 - 1, y1 + 2, x2 + 1, y2 + 3, r + 1, fill='#EEF1F6', outline='')
+        self._rrect(x1, y1, x2, y2, r, fill=fill, outline=edge, tags=tag)
+        t = self.c.create_text((x1 + x2) / 2, (y1 + y2) / 2 + 1, text=label,
+                               fill=fg, font=(*FONT, 10 if kind == 'primary' else 9), tags=tag)
+        if not hasattr(self, '_btn_base'):
+            self._btn_base = {}
+        self._btn_base[tag] = fill
+
+        def _go(e, _c=cmd, _t=tag):
+            self._flash_btn(_t)
+            if _c:
+                _c()
+        self.c.tag_bind(tag, '<Button-1>', _go)
+        return t
+
+    def _flash_btn(self, tag):
+        """按键按下反馈：变浅 + 整体下沉 2px 闪一下再恢复"""
+        base = getattr(self, '_btn_base', {}).get(tag, '#FCFDFE')
+        lite = '#4E7099' if base == BRAND else '#DCE7F5'
+        try:
+            for it in self.c.find_withtag(tag):
+                if self.c.type(it) == 'polygon':
+                    self.c.itemconfig(it, fill=lite)
+            self.c.move(tag, 0, 2)
+            self.after(150, lambda: self._btn_unflash(tag, base))
+        except Exception:
+            pass
+
+    def _btn_unflash(self, tag, base):
+        try:
+            self.c.move(tag, 0, -2)
+            for it in self.c.find_withtag(tag):
+                if self.c.type(it) == 'polygon':
+                    self.c.itemconfig(it, fill=base)
+        except Exception:
+            pass
+
+    # ---------- 纸面背景 ----------
+    def _paper(self):
+        W_, H_ = self.W, self.H
+        top, bot = (0xFF, 0xFF, 0xFF), (0xF5, 0xF7, 0xFB)
+        # 16 条宽色带近似渐变（canvas.scale 缩放时不会像 1px 细线那样露出横条纹）
+        bands = 16
+        for i in range(bands):
+            y1 = H_ * i / bands
+            y2 = H_ * (i + 1) / bands
+            k = (i + 0.5) / bands
+            col = '#%02x%02x%02x' % tuple(int(top[j] + (bot[j] - top[j]) * k) for j in range(3))
+            self.c.create_rectangle(0, y1, W_, y2 + 1, fill=col, outline='')
+        # 窗口外圈极淡投影（几层递减灰线，不发光）
+        for i, col in enumerate(['#E6EAF0', '#EAEDF2', '#EFF1F5']):
+            self._rrect(i + 2, i + 3, W_ - i - 2, H_ - i - 1, 12, fill='', outline=col)
+
+    def _apply_round_region(self):
+        """用系统窗口区域把窗口四角切成圆角（CreateRoundRectRgn，比涂透明色干净）"""
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            g = ctypes.windll.gdi32
+            g.CreateRoundRectRgn.restype = ctypes.c_void_p
+            g.CreateRoundRectRgn.argtypes = [ctypes.c_int] * 6
+            u.SetWindowRgn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool]
+            u.GetParent.argtypes = [ctypes.c_void_p]
+            u.GetParent.restype = ctypes.c_void_p
+            u.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            u.GetAncestor.restype = ctypes.c_void_p
+            hwnd = self.winfo_id()
+            root = u.GetAncestor(hwnd, 2) or hwnd        # GA_ROOT：真正的顶层窗口句柄
+            r = 26                                  # 2*r ≈ 圆角直径
+            for h in {hwnd, root}:
+                if not h:
+                    continue
+                rgn = g.CreateRoundRectRgn(0, 0, self.W + 1, self.H + 1, r, r)
+                u.SetWindowRgn(ctypes.c_void_p(h), ctypes.c_void_p(rgn), True)
+        except Exception:
+            pass
+
+    def _strip_chrome(self, force=False):
+        """把窗口的系统标题栏/边框去掉，但保持普通应用窗口（任务栏里一直可见）"""
+        if getattr(self, '_chrome_done', False) and not force:
+            return
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            u.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            u.GetAncestor.restype = ctypes.c_void_p
+            hwnd = self.winfo_id()
+            root = u.GetAncestor(hwnd, 2) or hwnd
+            GWL_STYLE = -16
+            GWL_EXSTYLE = -20
+            u.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+            u.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            u.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+            u.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+            st = u.GetWindowLongPtrW(ctypes.c_void_p(root), GWL_STYLE)
+            st &= ~(0x00C00000 | 0x00040000 | 0x00080000 | 0x00020000 | 0x00010000)  # 去标题栏/边框/系统菜单/最大最小按钮
+            u.SetWindowLongPtrW(ctypes.c_void_p(root), GWL_STYLE, st)
+            ex = u.GetWindowLongPtrW(ctypes.c_void_p(root), GWL_EXSTYLE)
+            ex = (ex | 0x00040000) & ~0x00000080
+            u.SetWindowLongPtrW(ctypes.c_void_p(root), GWL_EXSTYLE, ex)
+            u.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+            u.SetWindowPos(ctypes.c_void_p(root), None, 0, 0, 0, 0, 0x0037)
+            try:
+                # 去掉标题栏后 client 区域会变大 → 重新按 W×H 设一遍尺寸（保证左右边缘可拖）
+                self.geometry(f'{self.W}x{self.H}+{self.winfo_x()}+{self.winfo_y()}')
+                self.update_idletasks()
+            except Exception:
+                pass
+            self._chrome_done = True
+        except Exception:
+            pass
+
+    # ---------- 边框：1px 冷灰 + 内圈白高光 + 顶部品牌细线 ----------
+    def _edges(self):
+        c = self.c
+        # 不能用 fill='' 的全窗口 polygon 画边框：Tk 的 pick 仍会命中它内部，
+        # 它盖在最上层 → 把下面所有按钮的点击全挡掉（点不动/关不掉的根因）。
+        # 改用闭合折线描边：只命中线本身，不占内部面积。
+        W_, H_ = self.W, self.H
+        for (x1, y1, x2, y2, r, col) in [(1, 1, W_ - 2, H_ - 2, 12, '#DCE2EB'),
+                                          (2, 2, W_ - 3, H_ - 3, 11, '#FFFFFF')]:
+            pts = self._round_path(x1, y1, x2, y2, r, seg=24)
+            pts.append(pts[0])
+            c.create_line([v for p in pts for v in p], fill=col, width=1)
+        # 顶部“激光”：亮蓝渐变光束，只走左半（从最左缓缓走到中间），每 30 秒一轮（见 _laser_tick）
+        self._laser_items = []
+        self._laser_t0 = time.time()
+        for i in range(24):
+            self._laser_items.append(c.create_line(0, 1, 1, 1, fill='#E0EEFF', width=4))
+        self.ids['topline'] = c.create_line(0, 0, 0, 0, fill=BRAND, width=1)   # 占位（兼容 set_state）
+        self._laser_tick()
+
+    def _laser_loop(self):
+        try:
+            self._laser_tick()
+        except Exception:
+            pass
+        try:
+            self._notify_tick()
+        except Exception:
+            pass
+        try:
+            self.after(16, self._laser_loop)
+        except Exception:
+            pass
+
+    def _laser_tick(self):
+        items = getattr(self, '_laser_items', None)
+        if not items:
+            return
+        W_ = self.W
+        n = len(items)
+        kx = 1.0
+        ky = 1.0
+        region_x1 = 12.0
+        region_w = max(80.0, (W_ - 24.0) / 2.0)     # 只走左半：从左边一直到中间
+        p = ((time.time() - getattr(self, '_laser_t0', time.time())) % 20.0) / 20.0
+        head = region_x1 + p * region_w
+        tail_len = max(60.0, region_w * 0.45)
+        x_start = max(region_x1, head - tail_len)
+        seg = (head - x_start) / n if head > x_start else 0.0
+        c = self.c
+        for i, it in enumerate(items):
+            if seg <= 0:
+                c.coords(it, -20, ky, -19, ky)
+                continue
+            k = (i + 0.5) / n                       # 0 尾（浅）→ 1 头（亮蓝）
+            x1 = x_start + i * seg
+            c.coords(it, x1 * kx, ky, (x1 + seg + 0.6) * kx, ky)
+            cr = int(0xE0 + (0x1E - 0xE0) * k)
+            cg = int(0xEE + (0x7B - 0xEE) * k)
+            cb = int(0xFF + (0xFF - 0xFF) * k)
+            c.itemconfig(it, fill='#%02x%02x%02x' % (cr, cg, cb))
+
+    def _open_notices(self):
+        """点通知栏 → 弹出「通知公告」：多条按序显示"""
+        lst = list(getattr(self, 'notify_list', None) or [])
+        if not lst and getattr(self, 'notify_text', ''):
+            lst = [self.notify_text]
+        if not lst:
+            lst = [NOTIFY_DEFAULT]
+        win = tk.Toplevel(self)
+        win.title('通知公告')
+        try:
+            _ico = os.path.join(BASE_DIR, "语音录入.ico")
+            if os.path.isfile(_ico):
+                win.iconbitmap(_ico)
+        except Exception:
+            pass
+        win.configure(bg='#FFFFFF')
+        try:
+            win.resizable(True, True)
+        except Exception:
+            pass
+        w, h = 520, 320
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        x = min(max(0, self.winfo_rootx() + (self.W - w) // 2), max(0, sw - w))
+        y = min(max(0, self.winfo_rooty() + (self.H - h) // 2), max(0, sh - h - 60))
+        win.geometry(f'{w}x{h}+{x}+{y}')
+        tk.Label(win, text='通知公告', bg='#FFFFFF', fg=INK,
+                 font=(*FONT, 11, 'bold')).pack(anchor='w', padx=12, pady=(10, 4))
+        txt = tk.Text(win, font=(*FONT, 10), wrap='word', bg='#F7FAFD', fg=INK,
+                      relief='flat', bd=0, highlightthickness=1, highlightbackground=LINE)
+        txt.pack(fill='both', expand=True, padx=12, pady=(0, 12))
+        for i, s in enumerate(lst, 1):
+            txt.insert('end', f'{i}. {s}\n\n')
+        txt.configure(state='disabled')
+
+    def _notify_draw(self):
+        """顶部通知栏文字：放得下就静态显示；太长 → 像素级平滑滚动（33ms 一帧）"""
+        cv = getattr(self, '_notify_cv', None)
+        if cv is None or getattr(self, '_notify_item', None) is None:
+            return
+        txt = getattr(self, 'notify_text', '') or NOTIFY_DEFAULT
+        ky = getattr(self, '_zky', 1.0)
+        want = -max(9, int(round(12 * getattr(self, '_zkx', 1.0))))
+        f = getattr(self, '_notify_font', None)
+        if f is None or getattr(self, '_notify_fsz', None) != want:
+            try:
+                self._notify_font = tkfont.Font(family=FONT[0], size=want)
+            except Exception:
+                self._notify_font = None
+            self._notify_fsz = want
+            f = self._notify_font
+            try:
+                cv.itemconfig(self._notify_item, font=self._notify_font)
+            except Exception:
+                pass
+        try:
+            cv.itemconfig(self._notify_item, text=txt)
+            try:
+                w = int(cv['width'])
+            except Exception:
+                w = cv.winfo_width() or 400
+            tw = f.measure(txt) if f else len(txt) * 12
+            self._notify_w = tw + 16
+            self._notify_scroll = self._notify_w > w
+            self._notify_x = float(w) if self._notify_scroll else 2.0
+            cv.coords(self._notify_item, self._notify_x, 11 * ky)
+        except Exception:
+            pass
+
+    def _notify_tick(self):
+        if not getattr(self, '_notify_scroll', False):
+            return
+        cv = getattr(self, '_notify_cv', None)
+        if cv is None:
+            return
+        try:
+            self._notify_x -= 0.65
+            if self._notify_x + self._notify_w < 0:
+                try:
+                    self._notify_x = float(int(cv['width']))
+                except Exception:
+                    self._notify_x = 400.0
+            cv.coords(self._notify_item, self._notify_x, 11 * getattr(self, '_zky', 1.0))
+        except Exception:
+            pass
+
+    # ---------- 标题栏（46px） ----------
+    def _titlebar(self):
+        c = self.c
+        W_ = self.W
+        c.create_rectangle(2, 3, W_ - 3, 45, fill='#FDFEFF', outline='', tags='titlebar')
+        c.create_line(2, 45, W_ - 3, 45, fill=SOFT, tags='titlebar')
+        # 折叠键：侧栏图标（白底蓝框 + 实心块）—— 展开时实心在左、收起时实心在右
+        self._rrect(14, 13, 40, 33, 4, fill='#FFFFFF', outline=BRAND, width=1.4, tags='b_side')
+        if self.side_open:
+            self._rrect(16, 15, 25, 31, 2, fill=BRAND, outline='', tags='b_side')
+        else:
+            self._rrect(29, 15, 38, 31, 2, fill=BRAND, outline='', tags='b_side')
+        c.tag_bind('b_side', '<Button-1>', lambda e: self._toggle_side())
+        # 品牌长条：左边白色波形 + 右边白字「语音录入」
+        self._rrect(54, 8, 176, 38, 7, fill=BRAND, outline=BRAND, tags='titlebar')
+        for i, hh in enumerate([6, 13, 9, 15, 7]):
+            xx = 66 + i * 3
+            c.create_line(xx, 23 - hh / 2, xx, 23 + hh / 2,
+                          fill='#E6EEF8', width=2, tags='titlebar')
+        c.create_text(88, 23, text='语音录入', anchor='w', fill='#FFFFFF',
+                      font=(*FONT, 11, 'bold'), tags='titlebar')
+        # 顶部通知栏（圆角弧框 + 内嵌 Canvas 文字平滑滚动）
+        nx1, nx2 = 190, W_ - 215
+        oldcv = getattr(self, '_notify_cv', None)
+        if oldcv is not None:
+            try:
+                oldcv.destroy()
+            except Exception:
+                pass
+            self._notify_cv = None
+        if nx2 > nx1 + 60:
+            self._rrect(nx1, 10, nx2, 36, 12, fill='#F7FAFD', outline='#D7E1EE', tags='notifybox')
+            self._notify_cv = tk.Canvas(self.c, width=nx2 - nx1 - 16, height=22,
+                                        bg='#F7FAFD', highlightthickness=0, bd=0)
+            self._notify_win_w = nx2 - nx1 - 16
+            self._notify_win_h = 22
+            self._notify_win_item = self.c.create_window(nx1 + 8, 12, anchor='nw',
+                                                         width=self._notify_win_w,
+                                                         height=self._notify_win_h,
+                                                         window=self._notify_cv)
+            self._notify_item = self._notify_cv.create_text(2, 11, anchor='w', text='',
+                                                            fill=INK2, font=(*FONT, 9))
+            self.c.tag_bind('notifybox', '<Button-1>', lambda e: self._open_notices())
+            self._notify_cv.bind('<Button-1>', lambda e: self._open_notices())
+        else:
+            self._notify_cv = None
+            self._notify_item = None
+        self._notify_draw()
+        self.ids['sysdot'] = c.create_oval(W_ - 205, 20, W_ - 199, 26, fill=BRAND, outline='')
+        self.ids['sys'] = c.create_text(W_ - 191, 23, text='READY', anchor='w',
+                                       fill=INK2, font=(*F_MONO, 9))
+        for i, (ch, cmd) in enumerate([('−', self._minimize), ('□', self._toggle_max), ('×', self._on_close)]):
+            x = W_ - 118 + i * 36
+            self._rrect(x, 12, x + 28, 34, 4, fill='#FDFEFF',
+                        outline='#EFDCD9' if i == 2 else LINE, tags=f'win{i}')
+            c.create_text(x + 14, 23, text=ch, fill=ACCENT if i == 2 else INK3,
+                          font=(*F_MONO, 11), tags=f'win{i}')
+            c.tag_bind(f'win{i}', '<Button-1>', lambda e, f=cmd: f())
+        c.tag_bind('titlebar', '<Button-1>', self._drag_start)
+        c.tag_bind('titlebar', '<B1-Motion>', self._drag_move)
+
+    def _minimize(self):
+        try:
+            p = getattr(self, '_tb_proxy', None)
+            if p is not None and p.winfo_exists():
+                p.iconify()          # 把任务栏里的代理按钮最小化；<Unmap> 钩子会藏主窗口
+                return
+            self._was_min = True
+            self._minimizing = True
+            self.overrideredirect(False)
+            self.update_idletasks()
+            self.iconify()
+            self.after(600, lambda: setattr(self, '_minimizing', False))
+        except Exception:
+            self._minimizing = False
+
+    # ---------- 任务栏常驻代理（无边框主窗口自己在任务栏不显示 → 用一个小代理窗口挂任务栏按钮） ----------
+    def _make_tb_proxy(self):
+        try:
+            p = tk.Toplevel(self)
+            p.title("心屿•语音录入")
+            try:
+                _ico = os.path.join(BASE_DIR, "语音录入.ico")
+                if os.path.isfile(_ico):
+                    p.iconbitmap(_ico)
+            except Exception:
+                pass
+            p.geometry("160x40+-4000+-4000")
+            p.resizable(False, False)
+            self._tb_proxy = p
+            self.after(800, lambda: self._setup_proxy(True))
+        except Exception:
+            pass
+
+    def _setup_proxy(self, bind=False):
+        p = getattr(self, '_tb_proxy', None)
+        if p is None:
+            return
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            u.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            u.GetAncestor.restype = ctypes.c_void_p
+            u.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+            u.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            u.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+            u.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+            h = u.GetAncestor(p.winfo_id(), 2) or p.winfo_id()
+            ex = u.GetWindowLongPtrW(ctypes.c_void_p(h), -20)
+            u.SetWindowLongPtrW(ctypes.c_void_p(h), -20, ex | 0x00040000)   # WS_EX_APPWINDOW
+            try:
+                u.SetWindowLongPtrW(ctypes.c_void_p(h), -8, 0)      # 去掉 owner（有 owner 的窗口不进任务栏）
+            except Exception:
+                pass
+        except Exception:
+            pass
+        if bind:
+            try:
+                p.bind('<Unmap>', self._proxy_unmap)
+                p.bind('<Map>', self._proxy_map)
+            except Exception:
+                pass
+
+    def _proxy_unmap(self, e=None):
+        """任务栏按钮被点成最小化 → 藏主窗口"""
+        try:
+            if getattr(self, '_tb_syncing', False):
+                return
+            if str(self._tb_proxy.state()) == 'iconic':
+                self._tb_syncing = True
+                self.withdraw()
+                self.after(250, lambda: setattr(self, '_tb_syncing', False))
+        except Exception:
+            pass
+
+    def _proxy_map(self, e=None):
+        """任务栏按钮被点还原 → 还原主窗口"""
+        try:
+            if getattr(self, '_tb_syncing', False):
+                return
+            if str(self.state()) == 'withdrawn':
+                self._tb_syncing = True
+                self.deiconify()
+                self.overrideredirect(True)
+                self.geometry(f'{self.W}x{self.H}+{self.winfo_x()}+{self.winfo_y()}')
+                self._rebuild_ui()
+                self.after(250, lambda: setattr(self, '_tb_syncing', False))
+        except Exception:
+            pass
+
+    def _on_map(self, e=None):
+        if getattr(self, '_minimizing', False):
+            return
+        try:
+            if getattr(self, '_was_min', False) and str(self.state()) == 'normal':
+                self._was_min = False
+                self.after(80, self._after_restore)
+        except Exception:
+            pass
+
+    def _after_restore(self):
+        try:
+            self.overrideredirect(True)
+            self.geometry(f'{self.W}x{self.H}+{self.winfo_x()}+{self.winfo_y()}')
+            self.attributes('-topmost', True)
+            self.after(150, lambda: self.attributes('-topmost', False))
+            self._rebuild_ui()
+        except Exception:
+            pass
+
+    def _drag_start(self, e):
+        self._dx, self._dy = e.x, e.y
+
+    def _drag_move(self, e):
+        self.geometry(f'+{self.winfo_x() + e.x - self._dx}+{self.winfo_y() + e.y - self._dy}')
+
+    # ---------- 顶部控制行（66px） ----------
+    def _load_devices(self):
+        names = ["系统默认麦克风"]
+        ids = [None]
+        try:
+            import sounddevice as sd
+            inputs = []
+            for i, d in enumerate(sd.query_devices()):
+                if d.get("max_input_channels", 0) > 0:
+                    inputs.append((i, d["name"]))
+            lb = None
+            for i, nm in inputs:
+                if ('立体声混音' in nm or 'stereo mix' in nm.lower()
+                        or 'what u hear' in nm.lower() or 'loopback' in nm.lower()):
+                    lb = (i, nm)
+                    break
+            if lb:
+                names.append('🔊 内录：系统声音（' + lb[1] + '）')
+                ids.append(lb[0])
+            for i, nm in inputs:
+                names.append(nm)
+                ids.append(i)
+        except Exception:
+            pass
+        self._dev_names = names
+        self._dev_ids = ids
+
+    @staticmethod
+    def _short(s, n=22):
+        s = str(s)
+        return s if len(s) <= n else s[:n - 1] + '…'
+
+    def _topbar(self):
+        c = self.c
+        mx = self.sidew + 20   # 主区左边界（左侧留出对话栏）
+        mx2 = self.W - 20      # 主区右边界
+        avail = max(100, mx2 - mx)
+        _k = min(1.0, avail / 640.0)
+
+        def S(v):
+            return v * _k
+        # 「＋ 新建对话」放主区（折叠侧栏也能用）
+        self._button('b_new', mx, 59, mx + S(114), 97, '＋ 新建对话', 'primary', self._new_conv)
+
+        # 主按钮：宽度刚好包住「说完了，停」+ 左图标（左右留白对称）
+        _bx1 = mx + S(130)
+        _bw = S(136)
+        self.ids['btn_shadow'] = self._rrect(_bx1 - 2, 58, _bx1 + _bw + 2, 104, 8, fill='#E8EDF4', outline='')
+        self.ids['btn'] = self._rrect(_bx1, 56, _bx1 + _bw, 98, 7, fill=BRAND, outline=BRAND)
+        self.ids['btn_ico'] = c.create_text(_bx1 + S(16), 77, text='●', fill='#BFD6F0',
+                                           font=(*FONT, 11, 'bold'))
+        self.ids['btn_label'] = c.create_text(_bx1 + S(32), 77, anchor='w', text='开始说话',
+                                             fill='#FFFFFF', font=(*FONT, 12, 'bold'))
+        for it in [self.ids['btn'], self.ids['btn_ico'], self.ids['btn_label']]:
+            c.addtag_withtag('recbtn', it)
+        c.tag_bind('recbtn', '<Button-1>', lambda e: self.toggle())
+
+        # 复选框（靠主区右边；太窄就不画它了，省得和按钮打挤）
+        if avail >= 640:
+            _c_col = BRAND if self.auto_copy else '#C7D0DC'
+            self.ids['chk'] = self._rrect(mx2 - 130, 70, mx2 - 114, 86, 4, fill=_c_col, outline=_c_col, tags='chk')
+            self.ids['chktick'] = c.create_text(mx2 - 122, 78, text='✓' if self.auto_copy else '', fill='#FFFFFF',
+                                               font=(*FONT, 10, 'bold'), tags='chk')
+            c.create_text(mx2 - 105, 78, anchor='w', text='自动复制到剪贴板', fill=INK2,
+                          font=(*FONT, 10), tags='chk')
+            c.tag_bind('chk', '<Button-1>', lambda e: self._toggle_chk())
+        else:
+            self.ids.pop('chk', None)
+            self.ids.pop('chktick', None)
+
+    def _toggle_chk(self):
+        self.auto_copy = not self.auto_copy
+        col = BRAND if self.auto_copy else '#C7D0DC'
+        try:
+            self.c.itemconfig(self.ids['chk'], fill=col, outline=col)
+            self.c.itemconfig(self.ids['chktick'], text='✓' if self.auto_copy else '')
+        except Exception:
+            pass
+        try:
+            self.settings["auto_copy"] = self.auto_copy
+            save_settings(self.settings)
+        except Exception:
+            pass
+        self._status('自动复制到剪贴板：' + ('已开启' if self.auto_copy else '已关闭'))
+
+    def _show_devices(self):
+        if getattr(self, '_pop', None) is not None:   # 已经开着 → 再点箭头就收起
+            self._close_popup()
+            return
+        self._close_popup()
+        names = self._dev_names[:12]
+        # 用 Toplevel 做下拉列表：canvas 上画会被 Text 输入框盖住 → 必须独立窗口
+        pop = tk.Toplevel(self)
+        pop.overrideredirect(True)
+        w, h = 236, 30 * len(names) + 12
+        x = self.winfo_rootx() + 12
+        y = self.winfo_rooty() + 100
+        pop.geometry(f'{w}x{h}+{x}+{y}')
+        cv = tk.Canvas(pop, width=w, height=h, bg='#FFFFFF', bd=0,
+                       highlightthickness=1, highlightbackground=LINE)
+        cv.pack()
+        cv.create_rectangle(1, 1, w - 1, h - 1, fill='#FFFFFF', outline='')
+
+        def pick(i):
+            self.device_idx = i
+            try:
+                self.c.itemconfig(self.ids['device'], text=self._short(self._dev_names[i]))
+            except Exception:
+                pass
+            self._close_popup()
+            self._status('输入设备：' + self._short(self._dev_names[i], 24))
+
+        for i, line in enumerate(names):
+            yy = 19 + i * 30
+            t = cv.create_text(14, yy, anchor='w', text=self._short(line, 20),
+                               fill='#35435A', font=(*FONT, 10), tags=f'pop{i}')
+            cv.tag_bind(f'pop{i}', '<Enter>', lambda e, t=t, c=cv: c.itemconfig(t, fill=BRAND))
+            cv.tag_bind(f'pop{i}', '<Leave>', lambda e, t=t, c=cv: c.itemconfig(t, fill='#35435A'))
+            cv.tag_bind(f'pop{i}', '<Button-1>', lambda e, n=i: pick(n))
+        pop.bind('<Escape>', lambda e: self._close_popup())
+        pop.bind('<FocusOut>', lambda e: self._close_popup())
+        pop.focus_force()
+        self._pop = pop
+
+    def _close_popup(self):
+        p = getattr(self, '_pop', None)
+        if p is not None:
+            try:
+                p.destroy()
+            except Exception:
+                pass
+            self._pop = None
+        for it in self.popup:
+            try:
+                self.c.delete(it)
+            except Exception:
+                pass
+        self.popup = []
+
+    # ---------- 主文字面板 ----------
+    def _panel(self):
+        c = self.c
+        x1, x2 = self.sidew + 20, self.W - 20
+        y1, y2 = 112, self.H - 70
+        # 三层极淡投影
+        for i, col in enumerate(['#EFF2F6', '#F2F4F8', '#F6F8FA']):
+            self._rrect(x1 + 1, y1 + i + 2, x2 + 1, y2 + i + 2, 10, fill='', outline=col)
+        self._rrect(x1, y1, x2, y2, 10, fill='#FFFFFF', outline=LINE)
+        c.create_line(x1 + 10, y1 + 1, x2 - 10, y1 + 1, fill='#FFFFFF')
+        # 左侧竖条：跟面板左边框的直线段完全重位（同起点/终点，平头，不外溢）
+        self.ids['spine'] = c.create_line(x1, y1 + 10, x1, y2 - 10, fill=BRAND,
+                                          width=2.5, capstyle='butt')
+
+        # 面板头 36px（右侧只留状态：● 已出字 · 就绪 / ● 录音中 · mm:ss）
+        c.create_rectangle(x1 + 1, y1 + 1, x2 - 1, y1 + 36, fill='#FDFEFF', outline='')
+        c.create_line(x1 + 1, y1 + 36, x2 - 1, y1 + 36, fill=SOFT)
+        self.ids['bar'] = c.create_line(x1 + 22, y1 + 12, x1 + 22, y1 + 26, fill=BRAND, width=3)
+        self.ids['head'] = c.create_text(x1 + 32, y1 + 19, anchor='w', text='转写结果', fill=INK,
+                                        font=(*FONT, 10, 'bold'))
+        self.ids['hud'] = c.create_text(x2 - 14, y1 + 19, anchor='e', text='● 已出字 · 就绪',
+                                       fill=BRAND, font=(*FONT, 9))
+        # 行号紧贴左边框（34px）
+        c.create_rectangle(x1 + 3, y1 + 37, x1 + 37, y2 - 39, fill='#FDFEFF', outline='')
+        th = (y2 - 39) - (y1 + 37)
+        nrows = max(4, th // 34)
+        for i in range(1, nrows + 1):
+            c.create_text(x1 + 19, y1 + 53 + (i - 1) * 34, anchor='center', text=f'{i:02d}',
+                          fill='#C6CFDC', font=(*F_MONO, 9))
+        # 多行文字框
+        self.text = tk.Text(self.c, wrap='word', bd=0, highlightthickness=0,
+                            bg='#FFFFFF', fg='#26334A', insertbackground=ACCENT,
+                            selectbackground='#DCE7F5', selectforeground=INK,
+                            font=(*FONT, self.font_size), padx=6, pady=6,
+                            spacing1=4, spacing2=5, spacing3=5, undo=True)
+        self._text_win_w = max(100, x2 - (x1 + 38) - 20)
+        self._text_win_h = max(60, th)
+        self._text_win_item = c.create_window(x1 + 38, y1 + 37, anchor='nw',
+                                              width=self._text_win_w,
+                                              height=self._text_win_h, window=self.text)
+        self.text.tag_configure('dim', foreground='#B4BECC')
+        self.text.tag_configure('caret', foreground=ACCENT)
+        self.text.bind('<KeyRelease>', self._on_text_edit)
+        # 录音中：在文本框里敲键盘 / 点鼠标 → 立刻停止录音（老板要改东西了）
+        self.text.bind('<KeyPress>', self._on_text_key, add='+')
+        self.text.bind('<Button-1>', self._on_text_click, add='+')
+        # 选中文字可拖动移动；鼠标右键菜单 / 中键粘贴
+        self.text.bind('<ButtonPress-1>', self._on_text_press, add='+')
+        self.text.bind('<B1-Motion>', self._on_text_drag, add='+')
+        self.text.bind('<ButtonRelease-1>', self._on_text_release, add='+')
+        self.text.bind('<Button-3>', self._text_menu)
+        self.text.bind('<Button-2>', self._on_text_mid)
+        # 面板脚 38px
+        c.create_line(x1 + 1, y2 - 39, x2 - 1, y2 - 39, fill=SOFT)
+        c.create_rectangle(x1 + 1, y2 - 38, x2 - 1, y2 - 1, fill='#FDFEFF', outline='')
+        heights = [4,6,9,5,11,14,8,5,10,16,12,7,4,10,15,18,12,7,5,13,17,10,6,4,9,14,
+                   16,8,5,11,14,7,4,10,12,6]
+        for i in range(56):
+            hh = heights[i % len(heights)]
+            xx = x1 + 20 + i * 5
+            self.wave.append(c.create_rectangle(xx, y2 - 12 - hh, xx + 2, y2 - 12,
+                                               fill='#AFC0D4', outline=''))
+        self.ids['stats'] = c.create_text(x2 - 8, y2 - 19, anchor='e',
+                                         text='字数 0',
+                                         fill=INK3, font=(*F_MONO, 9))
+
+    # ---------- 底部工具行（62px） ----------
+    def _bottom(self):
+        c = self.c
+        mx, mx2 = self.sidew + 20, self.W - 20
+        avail = max(100, mx2 - mx)
+        _k = min(1.0, avail / 640.0)
+
+        def S(v):
+            return v * _k
+        y0 = self.H - 62
+        bt, bb = self.H - 46, self.H - 10
+        c.create_line(mx, y0, mx2, y0, fill=SOFT)
+        self._button('b_copy', mx, bt, mx + S(96), bb, '复制全部', 'primary', self._copy_all)
+        self._button('b_clear', mx + S(107), bt, mx + S(185), bb, '清空', cmd=self._clear)
+        self._button('b_minus', mx + S(196), bt, mx + S(240), bb, 'A-', cmd=lambda: self._font(-1))
+        self._button('b_plus', mx + S(251), bt, mx + S(295), bb, 'A+', cmd=lambda: self._font(1))
+        self.ids['dict_btn'] = self._button('b_dict', mx + S(306), bt, mx + S(404), bb,
+                                            f'词库({len(self.rules)})', cmd=self._dict)
+        c.create_oval(mx + S(398), bt + 4, mx + S(403), bt + 9, fill=ACCENT, outline='')
+        # 「发送」放左边一点（不挡"录音中/完事"提示）；「就绪」挪到版本号旁边
+        self.ids['send_btn'] = self._button('b_send', mx + S(420), bt, mx + S(520), bb, '发送', 'primary', self._send)
+        self._send_right = mx + S(520)
+        try:
+            self._status_font = tkfont.Font(family=FONT[0], size=9)
+        except Exception:
+            self._status_font = None
+        self.ids['statusdot'] = c.create_oval(mx2 - 50, self.H - 31, mx2 - 44, self.H - 25, fill=BRAND, outline='')
+        self.ids['status'] = c.create_text(mx2 - 56, self.H - 28, anchor='e',
+                                          text='就绪', fill=INK2, font=(*FONT, 9))
+        c.create_text(mx2, self.H - 28, anchor='e', text='v' + VERSION, fill=INK4,
+                      font=(*F_MONO, 9))
+
+    # ---------- 左侧：对话记录栏（新建对话 / 发送记录） ----------
+    def _sidebar(self):
+        if self.sidew <= 0:
+            return
+        c = self.c
+        x1, x2 = 12, self.sidew - 12
+        # 麦克风选择（移到左栏顶部原来「新建对话」的位置）
+        self._rrect(x1 - 1, 61, x2 + 1, 99, 7, fill='#E8EDF4', outline='')
+        self._rrect(x1, 59, x2, 97, 7, fill=BRAND, outline=BRAND, tags='combo')
+        self.ids['device'] = c.create_text(x1 + 12, 78, anchor='w',
+                                          text=self._short(self._dev_names[0]),
+                                          fill='#FFFFFF', font=(*FONT, 10), tags='combo')
+        c.create_line(x2 - 22, 75, x2 - 18, 79, x2 - 22, 83, fill='#FFFFFF', width=2, tags='combo')
+        c.tag_bind('combo', '<Button-1>', lambda e: self._show_devices())
+        # 面板：底边往上留出「意见与建议」外框的位置
+        py2 = self.H - 54
+        self._rrect(x1, 112, x2, py2, 10, fill='#FFFFFF', outline=LINE)
+        c.create_line(x1 + 10, 113, x2 - 10, 113, fill='#FFFFFF')
+        c.create_rectangle(x1 + 1, 114, x2 - 1, 148, fill='#FDFEFF', outline='')
+        c.create_line(x1 + 1, 148, x2 - 1, 148, fill=SOFT)
+        c.create_line(x1 + 20, 124, x1 + 20, 138, fill=BRAND, width=3)
+        c.create_text(x1 + 30, 131, anchor='w', text='对话记录', fill=INK,
+                      font=(*FONT, 10, 'bold'))
+        self.ids['convcount'] = c.create_text(x2 - 12, 131, anchor='e', text='',
+                                              fill=INK3, font=(*F_MONO, 9))
+        # 翻页（在对话记录框里、靠底）
+        fy = py2 - 38
+        self._button('b_prev', x1 + 10, fy, x1 + 48, fy + 28, '▲', cmd=lambda: self._page(-1))
+        self._button('b_next', x2 - 48, fy, x2 - 10, fy + 28, '▼', cmd=lambda: self._page(1))
+        self.ids['pageno'] = c.create_text((x1 + x2) / 2, fy + 14, text='',
+                                           fill=INK3, font=(*F_MONO, 9))
+        self._page_size = max(1, (fy - 6 - 154) // 44)
+        # 「意见与建议」：在对话记录框外面（下面），外面套一个跟对话记录框同宽的框（高度同“复制全部”）
+        oy1, oy2 = self.H - 46, self.H - 10
+        self._rrect(x1, oy1, x2, oy2, 10, fill='#FFFFFF', outline=LINE)
+        self._button('b_fb', x1 + 4, oy1 + 3, x2 - 4, oy2 - 3, '意见与建议', 'primary', self._feedback)
+        self._refresh_convlist()
+
+    @staticmethod
+    def _auto_title(s):
+        return (' '.join(str(s).split()) or '（空）')[:14]
+
+    @staticmethod
+    def _conv_title(conv):
+        t = (conv.get("标题") or "").strip()
+        return t if t else BusinessVoice._auto_title(conv.get("内容") or "")
+
+    def _refresh_convlist(self):
+        if self.sidew <= 0:
+            return
+        c = self.c
+        x1, x2 = 12, self.sidew - 12
+        try:
+            c.delete('convrow')
+        except Exception:
+            pass
+        n = len(self.convos)
+        pages = max(1, (n + self._page_size - 1) // self._page_size)
+        self.cur_page = max(0, min(self.cur_page, pages - 1))
+        ordered = sorted(self.convos, key=lambda d: -int(d.get("id") or 0))
+        start = self.cur_page * self._page_size
+        for i, conv in enumerate(ordered[start:start + self._page_size]):
+            y = 154 + i * 44
+            cid = int(conv.get("id") or 0)
+            on = (cid == self.cur_id)
+            bg = '#EDF2F9' if on else '#FFFFFF'
+            tags = ('convrow', f'conv{cid}')
+            self._rrect(x1 + 8, y, x2 - 8, y + 42, 6, fill=bg,
+                        outline='#C9D8EC' if on else '', tags=tags)
+            c.create_text(x1 + 20, y + 14, anchor='w',
+                          text=self._short(self._conv_title(conv), 14),
+                          fill=BRAND if on else '#35435A',
+                          font=(*FONT, 9, 'bold' if on else 'normal'), tags=tags)
+            meta = (conv.get("时间") or "")[-11:] + f' · {len(conv.get("内容") or "")} 字'
+            c.create_text(x1 + 20, y + 30, anchor='w', text=meta, fill=INK3,
+                          font=(*F_MONO, 8), tags=tags)
+            c.tag_bind(f'conv{cid}', '<Button-1>', lambda e, k=cid: self._open_conv(k))
+        try:
+            c.itemconfig(self.ids['convcount'], text=f'{n} 条')
+            c.itemconfig(self.ids['pageno'], text=f'{self.cur_page + 1}/{pages}')
+        except Exception:
+            pass
+
+    def _page(self, d):
+        self.cur_page += d
+        self._refresh_convlist()
+
+    def _load_cur_conv(self):
+        conv = next((c for c in self.convos if c.get("id") == self.cur_id), None)
+        if conv is None:
+            return
+        self.text.delete('1.0', 'end')
+        self.text.insert('1.0', conv.get("内容") or "")
+        self.text.edit_reset()
+        self._sync_prev_text()
+        self._update_stats()
+        self._draft_save()
+
+    def _commit(self):
+        """把文本框内容存成当前对话记录（发送 / 新建 / 切换时用）"""
+        content = self.text.get('1.0', 'end-1c')
+        if not content.strip():
+            return False, None
+        now = time.strftime('%Y-%m-%d %H:%M')
+        conv = None
+        if self._force_new:
+            # 刚录了新内容：不管当前停在哪条历史，都必须新增一条（不覆盖历史）
+            self.cur_id = None
+        if self.cur_id is not None:
+            conv = next((c for c in self.convos if c.get("id") == self.cur_id), None)
+        if conv is None:
+            nid = max([int(c.get("id") or 0) for c in self.convos] + [0]) + 1
+            conv = {"id": nid, "标题": self._auto_title(content.strip()),
+                    "时间": now, "内容": content}
+            self.convos.append(conv)
+            self.cur_id = nid
+            self._force_new = False
+        elif conv.get("内容") != content:
+            conv["内容"] = content
+            conv["时间"] = now
+            conv["标题"] = self._auto_title(content.strip())   # 摘要跟着改
+        else:
+            return True, conv
+        save_convos(self.convos, self.cur_id)
+        self._draft_clear()
+        return True, conv
+
+    def _send(self):
+        ok, conv = self._commit()
+        if not conv:
+            self._status('没有内容可发送（先说话）', ACCENT)
+            return
+        # 发送完自动开一条新的空白对话
+        self.cur_id = None
+        self._force_new = False
+        self.text.delete('1.0', 'end')
+        self._sync_prev_text()
+        self._update_stats()
+        self._refresh_convlist()
+        save_convos(self.convos, self.cur_id)
+        self._status(f"已记录 · 第{conv['id']}条 · 新对话已开", BRAND)
+
+    def _new_conv(self):
+        saved = False
+        if self.text.get('1.0', 'end-1c').strip():
+            ok, conv = self._commit()
+            saved = bool(ok and conv)
+        self.cur_id = None
+        self.cur_page = 0
+        self.text.delete('1.0', 'end')
+        self._sync_prev_text()
+        self._draft_clear()
+        self._update_stats()
+        self._refresh_convlist()
+        save_convos(self.convos, self.cur_id)
+        self._status(('上一条已保存 · ' if saved else '') + '新对话 · 说完了点发送')
+
+    def _open_conv(self, cid):
+        if cid == self.cur_id:
+            return
+        if self.text.get('1.0', 'end-1c').strip():
+            self._commit()
+        conv = next((c for c in self.convos if c.get("id") == cid), None)
+        if conv is None:
+            self._refresh_convlist()
+            return
+        self.cur_id = cid
+        self._load_cur_conv()
+        self._refresh_convlist()
+        save_convos(self.convos, self.cur_id)
+        self._status(f"已打开第 {cid} 条对话")
+
+    # ---------- 意见反馈 ----------
+    def _feedback(self):
+        old = getattr(self, '_fb_win', None)
+        if old is not None:
+            try:
+                old.destroy()
+            except Exception:
+                pass
+        win = tk.Toplevel(self)
+        self._fb_win = win
+        fb_title = '意见与建议（我们会认真听取您的意见与建议，并及时反馈）'
+        win.title(fb_title)
+        try:
+            _ico = os.path.join(BASE_DIR, "语音录入.ico")
+            if os.path.isfile(_ico):
+                win.iconbitmap(_ico)
+        except Exception:
+            pass
+        win.configure(bg='#FFFFFF')
+        try:
+            win.resizable(True, True)
+        except Exception:
+            pass
+        w, h = 640, 360
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        x = min(max(0, self.winfo_rootx() + (self.W - w) // 2), max(0, sw - w))
+        y = min(max(0, self.winfo_rooty() + (self.H - h) // 2), max(0, sh - h - 60))
+        win.geometry(f'{w}x{h}+{x}+{y}')
+
+        def rbutton(parent, text, cmd, primary=False, bw=80, bh=28, side='left'):
+            fill = BRAND if primary else '#EDF2F9'
+            fg = '#FFFFFF' if primary else BRAND
+            cv = tk.Canvas(parent, width=bw, height=bh, bg='#FFFFFF',
+                           highlightthickness=0, bd=0)
+            pts = self._round_path(1, 1, bw - 1, bh - 1, 7, seg=6)
+            poly = cv.create_polygon([v for p in pts for v in p], fill=fill, outline=fill, tags='b')
+            cv._tid = cv.create_text(bw / 2, bh / 2, text=text, fill=fg, font=(*FONT, 9), tags='b')
+            lite = '#4E7099' if primary else '#DCE7F5'
+
+            def _restore():
+                try:
+                    cv.move('b', 0, -1)
+                    cv.itemconfig(poly, fill=fill)
+                except Exception:
+                    pass
+
+            def _on(e):
+                try:
+                    cv.move('b', 0, 1)
+                    cv.itemconfig(poly, fill=lite)
+                except Exception:
+                    pass
+                cv.after(150, _restore)
+                cmd()
+            cv.tag_bind('b', '<Button-1>', _on)
+            cv.pack(side=side, padx=4)
+            return cv
+
+        def rentry(parent, width=None, expand=True):
+            cv = tk.Canvas(parent, height=30, bg='#FFFFFF', highlightthickness=0, bd=0)
+            if width:
+                cv.configure(width=width)
+            ent = tk.Entry(cv, font=(*FONT, 10), relief='flat', bd=0, highlightthickness=0,
+                           bg='#F7FAFD', fg=INK, insertbackground=ACCENT)
+            wnd = cv.create_window(8, 15, anchor='w', window=ent, height=20, width=60)
+
+            def redraw(e=None):
+                try:
+                    W_ = max(20, cv.winfo_width())
+                    cv.delete('r')
+                    pts = self._round_path(1, 1, W_ - 1, 29, 7, seg=6)
+                    cv.create_polygon([v for p in pts for v in p],
+                                      fill='#F7FAFD', outline=LINE, tags='r')
+                    cv.tag_lower('r')
+                    cv.coords(wnd, 8, 15)
+                    cv.itemconfigure(wnd, width=max(10, W_ - 16))
+                except Exception:
+                    pass
+
+            cv.bind('<Configure>', redraw)
+            cv.after(10, redraw)
+            if expand:
+                cv.pack(side='left', fill='x', expand=True, padx=(2, 8))
+            else:
+                cv.pack(side='left', padx=(2, 2))
+            return ent
+
+        tk.Label(win, text='我们的联系方式：hunteryangzm@outlook.com', bg='#FFFFFF', fg=INK,
+                 font=(*FONT, 10, 'bold')).pack(anchor='w', padx=12, pady=(10, 4))
+        # 文本框：圆角外框 + 内嵌 Text
+        tcv = tk.Canvas(win, height=110, bg='#FFFFFF', highlightthickness=0, bd=0)
+        tcv.pack(fill='both', expand=True, padx=12)
+        txt = tk.Text(tcv, font=(*FONT, 11), wrap='word', bg='#F7FAFD', fg=INK,
+                      relief='flat', bd=0, highlightthickness=0, height=4)
+        twnd = tcv.create_window(8, 8, anchor='nw', window=txt, width=60, height=40)
+
+        def tredraw(e=None):
+            try:
+                W_ = max(40, tcv.winfo_width())
+                H_ = max(40, tcv.winfo_height())
+                tcv.delete('r')
+                pts = self._round_path(1, 1, W_ - 1, H_ - 1, 8, seg=6)
+                tcv.create_polygon([v for p in pts for v in p],
+                                   fill='#F7FAFD', outline=LINE, tags='r')
+                tcv.tag_lower('r')
+                tcv.coords(twnd, 8, 8)
+                tcv.itemconfigure(twnd, width=max(20, W_ - 16), height=max(20, H_ - 16))
+            except Exception:
+                pass
+
+        tcv.bind('<Configure>', tredraw)
+        tcv.after(10, tredraw)
+        files = []
+        arow = tk.Frame(win, bg='#FFFFFF')
+        arow.pack(fill='x', padx=12, pady=4)
+        albl = tk.Label(arow, text='（可附图片 / 视频）', bg='#FFFFFF', fg=INK3, font=(*FONT, 8))
+        albl.pack(side='left')
+
+        def add_file(kind):
+            from tkinter import filedialog
+            if kind == 'img':
+                p = filedialog.askopenfilename(
+                    title='选图片', filetypes=[('图片', '*.png *.jpg *.jpeg *.gif *.bmp'), ('全部', '*.*')])
+            else:
+                p = filedialog.askopenfilename(
+                    title='选视频', filetypes=[('视频', '*.mp4 *.mov *.avi *.mkv'), ('全部', '*.*')])
+            if p:
+                try:
+                    if os.path.getsize(p) > 18 * 1024 * 1024:
+                        albl.config(text='文件太大（>18MB）')
+                        return
+                except Exception:
+                    pass
+                files.append(p)
+                albl.config(text=f'已添加 {len(files)} 个附件')
+
+        rbutton(arow, '＋图片', lambda: add_file('img'), bw=70)
+        rbutton(arow, '＋视频', lambda: add_file('vid'), bw=70)
+        # 底部一行：发送（右） 邮箱[框] 电话 [区号]-[号码]
+        brow = tk.Frame(win, bg='#FFFFFF')
+        brow.pack(fill='x', padx=12, pady=(6, 10))
+        cv_send = rbutton(brow, '发送', lambda: send(), primary=True, bw=74, side='right')
+        tk.Label(brow, text='邮箱：', bg='#FFFFFF', fg=INK2,
+                 font=(*FONT, 9)).pack(side='left')
+        ce = rentry(brow, width=150, expand=False)
+        tk.Label(brow, text='电话：', bg='#FFFFFF', fg=INK2,
+                 font=(*FONT, 9)).pack(side='left')
+        cq = rentry(brow, width=52, expand=False)
+        tk.Label(brow, text='-', bg='#FFFFFF', fg=INK2, font=(*FONT, 9)).pack(side='left')
+        cp = rentry(brow, width=184, expand=False)
+
+        def set_btn_text(t):
+            try:
+                cv_send.itemconfig(cv_send._tid, text=t)
+            except Exception:
+                pass
+
+        def send():
+            content = txt.get('1.0', 'end-1c').strip()
+            if not content:
+                set_btn_text('写点内容')
+                win.after(1200, lambda: set_btn_text('发送'))
+                return
+            if not FEEDBACK_URL:
+                set_btn_text('未配置反馈服务器')
+                win.after(1500, lambda: set_btn_text('发送'))
+                return
+            contact = []
+            if ce.get().strip():
+                contact.append('邮箱: ' + ce.get().strip())
+            if cp.get().strip() or cq.get().strip():
+                _ph = (cq.get().strip() + '-' if cq.get().strip() else '') + cp.get().strip()
+                contact.append('电话: ' + _ph)
+            payload = {"content": content, "contact": '  '.join(contact), "files": [],
+                       "ts": time.strftime('%Y-%m-%d %H:%M:%S')}
+            for p in files:
+                try:
+                    with open(p, 'rb') as f:
+                        payload["files"].append({"name": os.path.basename(p),
+                                                 "b64": base64.b64encode(f.read()).decode('ascii')})
+                except Exception:
+                    pass
+            set_btn_text('发送中…')
+
+            def _work():
+                try:
+                    r = _http_json(FEEDBACK_URL, payload, timeout=25)
+                    ok = bool(isinstance(r, dict) and r.get('ok'))
+                except Exception:
+                    ok = False
+                try:
+                    win.after(0, lambda: _done(ok))
+                except Exception:
+                    pass
+
+            def _done(ok):
+                if ok:
+                    set_btn_text('已发送 ✓')
+                    win.after(700, win.destroy)
+                else:
+                    set_btn_text('发送失败')
+                    win.after(1500, lambda: set_btn_text('发送'))
+
+            threading.Thread(target=_work, daemon=True).start()
+
+    # ---------- 状态外观 ----------
+    def set_state(self, rec):
+        """只切界面外观（颜色/文案），不动文字内容"""
+        self.rec = rec
+        c = self.c
+        accent = ACCENT if rec else BRAND
+        self.c.itemconfig(self.ids['topline'], fill=accent)
+        c.itemconfig(self.ids['btn'], fill=accent, outline=accent)
+        c.itemconfig(self.ids['btn_ico'], text='■' if rec else '●',
+                     fill='#FFE1DE' if rec else '#BFD6F0')
+        c.itemconfig(self.ids['btn_label'], text='说完了，停' if rec else '开始说话')
+        c.itemconfig(self.ids['sys'], text='RECORDING' if rec else 'READY',
+                     fill='#A34A43' if rec else INK2)
+        c.itemconfig(self.ids['sysdot'], fill=accent)
+        c.itemconfig(self.ids['spine'], fill=accent)
+        c.itemconfig(self.ids['bar'], fill=accent)
+        c.itemconfig(self.ids['head'], text='实时转写' if rec else '转写结果')
+        c.itemconfig(self.ids['hud'], text='● 录音中 · 00:00' if rec else '● 已出字 · 就绪',
+                     fill=accent)
+        c.itemconfig(self.ids['statusdot'], fill=accent)
+
+    def _status(self, msg, color=INK2):
+        try:
+            msg = str(msg)
+            # 自适应：按像素量宽，超了就截断 + …（往右缩），不压到发送按钮
+            try:
+                kx = getattr(self, '_zkx', 1.0)
+                avail = (self.W - 86 * kx) - (getattr(self, '_send_right', 0) * kx + 10)
+                f = getattr(self, '_status_font', None)
+                if f is not None and avail > 24 and f.measure(msg) > avail:
+                    s = msg
+                    while s and f.measure(s + '…') > avail:
+                        s = s[:-1]
+                    msg = s + '…'
+            except Exception:
+                pass
+            self.c.itemconfig(self.ids['status'], text=msg, fill=color)
+        except Exception:
+            pass
+
+    def _update_stats(self, secs=None):
+        try:
+            txt = self.text.get('1.0', 'end-1c').replace('\n', '').replace('　', '')
+            n = len(txt)
+            if secs is not None:
+                self.c.itemconfig(self.ids['stats'], text=f'{n} 字    本次 {secs*1000:.0f} ms')
+            else:
+                self.c.itemconfig(self.ids['stats'], text=f'{n} 字')
+        except Exception:
+            pass
+
+    # ---------- 模型加载 / 轮询 ----------
+    def _preload(self):
+        try:
+            get_recognizer()
+            try:
+                transcribe(np.zeros(SR, dtype=np.float32), SR)   # 预热（GPU 首次要编内核）
+            except Exception:
+                pass
+            self.ui_q.put(("status", "就绪", INK2))
+        except Exception:
+            self.ui_q.put(("status", "模型加载失败：" + traceback.format_exc(limit=2), ACCENT))
+
+    def _poll(self):
+        try:
+            while True:
+                item = self.ui_q.get_nowait()
+                kind = item[0]
+                if kind == "status":
+                    self._status(item[1], item[2] if len(item) > 2 else INK2)
+                elif kind == "result":
+                    self._show_result(item[1], item[2])
+                elif kind == "error":
+                    self._clear_preview()
+                    self._status(item[1], ACCENT)
+                    self.state_ = "idle"
+                    self.set_state(False)
+                elif kind == "preview":
+                    self._apply_preview(item[1])
+                elif kind == "hotkey":
+                    self.toggle()
+                elif kind == "notify":
+                    lst = item[1] if isinstance(item[1], list) else [item[1]]
+                    if lst != getattr(self, 'notify_list', None):
+                        self.notify_list = list(lst)
+                        self.notify_text = '　　·　　'.join(lst)
+                        self._notify_idx = 0
+                        self._notify_draw()
+        except queue.Empty:
+            pass
+        except Exception:
+            self._status("界面刷新出错：" + traceback.format_exc(limit=2), ACCENT)
+        finally:
+            if self.rec and self.state_ == "recording":
+                lv = min(1.0, getattr(self.recorder, "level", 0.0) * 12)
+                n = int(lv * 5)
+                self._status("录音中 · 音量 " + "▮" * n + "·" * (5 - n) +
+                             " · 按 Ctrl+空格 结束", ACCENT)
+            self.after(80, self._poll)
+
+    # ---------- 录音 ----------
+    def toggle(self):
+        if self.state_ == "recording":
+            self.stop_rec()
+        elif self.state_ == "idle":
+            self.start_rec()
+
+    def start_rec(self):
+        if self.state_ != "idle":
+            return
+        try:
+            self.recorder.start(self._dev_ids[self.device_idx])
+        except Exception as e:
+            self._status("麦克风打不开：" + str(e), ACCENT)
+            return
+        self.state_ = "recording"
+        self._rec_t0 = time.time()
+        self._preview_busy = False
+        self._clear_preview()
+        self.text.mark_set("preview_start", self.text.index("insert"))
+        self.text.mark_gravity("preview_start", "left")
+        self.set_state(True)
+        self._status("录音中 · 正在监听麦克风 · 按 Ctrl+空格 结束并出字", ACCENT)
+        self.after(400, self._preview_tick)
+
+    def _preview_tick(self):
+        if self.state_ != "recording":
+            return
+        elapsed = time.time() - self._rec_t0
+        if not self._preview_busy:
+            audio, sr = self.recorder.snapshot()
+            if audio is not None and len(audio) > sr * 0.45:
+                self._preview_busy = True
+                threading.Thread(target=self._preview_work, args=(audio, sr), daemon=True).start()
+        interval = 2000 if elapsed > 15 else (1000 if elapsed > 6 else 500)
+        self.after(interval, self._preview_tick)
+
+    def _preview_work(self, audio, sr):
+        try:
+            txt = transcribe(audio, sr)
+            if txt and _PUNCT_RE.sub("", txt):
+                self.ui_q.put(("preview", txt))
+        except Exception:
+            pass
+        finally:
+            self._preview_busy = False
+
+    def _clear_preview(self):
+        try:
+            rng = self.text.tag_ranges("dim")
+            if rng:
+                self.text.delete(rng[0], rng[1])
+        except Exception:
+            pass
+
+    def _apply_preview(self, txt):
+        if self.state_ != "recording":
+            return
+        try:
+            rng = self.text.tag_ranges("dim")
+            if rng:
+                self.text.delete(rng[0], rng[1])
+            disp = apply_corrections(txt, self.rules)
+            self.text.insert("preview_start", disp, ("dim",))
+            # 预览长到框底要自己往上滚，始终让最新一行可见
+            try:
+                self.text.see(self.text.index("preview_start + %dc" % len(disp)))
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def stop_rec(self):
+        audio, sr = self.recorder.stop()
+        self._clear_preview()
+        if audio is None or len(audio) < sr * 0.15:
+            self.state_ = "idle"
+            self.set_state(False)
+            self._status("没录到声音（太短），重来", ACCENT)
+            return
+        rms = float(np.sqrt(np.mean(audio ** 2)))
+        self.state_ = "working"
+        self.c.itemconfig(self.ids['btn_label'], text='识别中…')
+        self._status("识别中…", INK2)
+        threading.Thread(target=self._work, args=(audio, sr, rms), daemon=True).start()
+
+    def _work(self, audio, sr, rms):
+        t0 = time.time()
+        try:
+            text = transcribe(audio, sr)
+            secs = time.time() - t0
+            if not text or not _PUNCT_RE.sub("", text):
+                self.ui_q.put(("error", "没听清（只有标点或声音太小，rms=%.4f）" % rms))
+                return
+            self.ui_q.put(("result", text, secs))
+        except Exception:
+            self.ui_q.put(("error", "识别出错：" + traceback.format_exc(limit=2)))
+        finally:
+            # 这一轮说完：放掉显卡显存池重建识别器（回到刚启动时的占用，后台做不卡界面）
+            threading.Thread(target=recycle_recognizer, daemon=True).start()
+
+    def _show_result(self, text, secs):
+        try:
+            _r = load_rules()          # 识别前重读词库文件（词库里刚加的规则立即生效）
+            if _r:
+                self.rules = _r
+        except Exception:
+            pass
+        display = apply_corrections(text, self.rules)
+        try:
+            start = self.text.index("preview_start")
+        except Exception:
+            start = self.text.index("insert")
+        self.text.insert(start, display)
+        end = self.text.index("%s + %dc" % (start, len(display)))
+        self.text.mark_set("insert", end)
+        self._sync_prev_text()
+        self.text.see("insert")
+        if self.auto_copy:
+            self._do_copy(silent=True)
+        self.state_ = "idle"
+        self.set_state(False)
+        self._force_new = True          # 新录的内容：发送时一定新增一条记录
+        self._draft_save()
+        self._status(f"完事：{len(display)} 字 / {secs*1000:.0f} ms · 已复制到剪贴板，去粘贴吧", BRAND)
+        self._update_stats(secs)
+
+    # ---------- 草稿自动保存（意外中断保护） ----------
+    def _draft_save(self):
+        self._draft_job = None
+        try:
+            with open(DRAFT_PATH, 'w', encoding='utf-8') as f:
+                f.write(self.text.get('1.0', 'end-1c'))
+        except Exception:
+            pass
+
+    def _draft_clear(self):
+        try:
+            with open(DRAFT_PATH, 'w', encoding='utf-8') as f:
+                f.write('')
+        except Exception:
+            pass
+
+    # ---------- 改完 3 秒自动复制最新 ----------
+    def _on_text_edit(self, event=None):
+        if self._copy_job:
+            try:
+                self.after_cancel(self._copy_job)
+            except Exception:
+                pass
+        self._copy_job = self.after(3000, self._auto_copy_now)
+        if self._draft_job:
+            try:
+                self.after_cancel(self._draft_job)
+            except Exception:
+                pass
+        self._draft_job = self.after(800, self._draft_save)
+        if getattr(self, '_fix_job', None) is not None:
+            try:
+                self.after_cancel(self._fix_job)
+            except Exception:
+                pass
+        _d = 1800 if getattr(self, '_sel_active', False) else 450
+        self._fix_job = self.after(_d, self._delayed_word_check)
+        # 连续编辑算一个“改动段”：段内先记下原文，删完再敲也能对上（删除+重敲 = 整词替换）
+        try:
+            cur = self.text.get('1.0', 'end-1c')
+            now = time.time()
+            if self._last_text is None:
+                self._last_text = cur
+            if self._burst_base is None:
+                self._burst_base = self._last_text
+            self._last_text = cur
+            self._last_key_t = now
+        except Exception:
+            pass
+        self._update_stats()
+
+    def _auto_copy_now(self):
+        self._copy_job = None
+        if self.auto_copy:
+            self._do_copy(silent=True)
+            self._status("已自动复制最新文字到剪贴板（改后 3 秒）", BRAND)
+
+    # ---------- 同错词批量更正（改一处 → 全篇同词跟改 + 记入词库） ----------
+    @staticmethod
+    def _is_word(s):
+        """中文≥2字 或 英文≥2字母（整串就是这个词）；单字/单字母不算"""
+        if not s:
+            return False
+        if re.fullmatch(r'[\u4e00-\u9fff]{2,}', s):
+            return True
+        if re.fullmatch(r'[A-Za-z]{2,}', s):
+            return True
+        return False
+
+    @staticmethod
+    def _count_word(text, w):
+        if re.fullmatch(r'[A-Za-z]{2,}', w):
+            return len(re.findall(r'(?<![A-Za-z])' + re.escape(w) + r'(?![A-Za-z])', text))
+        return text.count(w)
+
+    def _delayed_word_check(self):
+        self._fix_job = None
+        self._check_word_fix()
+
+    def _sync_prev_text(self):
+        try:
+            t = self.text.get('1.0', 'end-1c')
+            self._prev_text = t
+            self._burst_base = t
+            self._last_text = t
+            self._last_key_t = 0.0
+            self._sel_active = False
+            self._sel_repl = None
+            self._sel_off = None
+        except Exception:
+            pass
+
+    def _check_word_fix(self):
+        """【选改入库】选中改字（停手后）拿最终结果问：后面同样的要不要一起改 / 要不要记入词库
+        —— 只有「选中后改字」才提示；普通打字、删除重敲都不提示"""
+        try:
+            new = self.text.get('1.0', 'end-1c')
+            old = getattr(self, '_burst_base', None) or getattr(self, '_prev_text', None)
+            sel = getattr(self, '_sel_repl', None)
+            off = getattr(self, '_sel_off', None)
+            act = getattr(self, '_sel_active', False)
+            self._sel_repl = None
+            self._sel_off = None
+            self._sel_active = False
+            if old is None:
+                self._prev_text = new
+                self._burst_base = new
+                return
+            if old == new:
+                return
+            self._prev_text = new
+            self._burst_base = new
+            if not act or not sel or off is None or len(sel) > 40:
+                return
+            if old[off:off + len(sel)] != sel:
+                return
+            A = sel
+            L = len(new) - len(old) + len(sel)
+            B = new[off:off + L] if L > 0 else ''
+            if not B or A == B or '\n' in A or '\n' in B or len(B) > 60:
+                return
+            cnt = self._count_word(new, A)
+            self._show_fix_prompt(A, B, cnt)      # cnt=0 → 问「要不要记入词库」
+        except Exception:
+            pass
+
+    def _close_fix_prompt(self):
+        j = getattr(self, '_fix_toast_job', None)
+        if j is not None:
+            try:
+                self.after_cancel(j)
+            except Exception:
+                pass
+            self._fix_toast_job = None
+        p = getattr(self, '_fix_pop', None)
+        if p is not None:
+            try:
+                p.destroy()
+            except Exception:
+                pass
+            self._fix_pop = None
+        try:
+            self._burst_base = self.text.get('1.0', 'end-1c')
+            self._last_text = self._burst_base
+        except Exception:
+            pass
+
+    def _show_fix_prompt(self, a, b, n):
+        self._close_fix_prompt()
+        self._fix_a, self._fix_b = a, b
+        pop = tk.Toplevel(self)
+        pop.overrideredirect(True)
+        try:
+            pop.attributes('-topmost', True)
+        except Exception:
+            pass
+        self._fix_pop = pop
+        w, h = 500, 44
+        x = min(max(10, self.winfo_rootx() + (self.W - w) // 2), max(10, self.winfo_screenwidth() - w - 10))
+        y = self.winfo_rooty() + self.H - 132
+        pop.geometry(f'{w}x{h}+{x}+{y}')
+        cv = tk.Canvas(pop, width=w, height=h, bg='#FFFFFF', highlightthickness=0, bd=0)
+        cv.pack()
+        pts = self._round_path(1, 1, w - 1, h - 1, 12, seg=8)
+        cv.create_polygon([v for p in pts for v in p], fill='#F7FAFD', outline='#D7E1EE')
+        if n > 0:
+            txt = f'还有 {n} 处同样的「{self._short(a, 10)}」，一起改成「{self._short(b, 10)}」？'
+        else:
+            txt = f'记入词库：「{self._short(a, 10)}」 → 「{self._short(b, 10)}」？'
+        cv.create_text(14, h / 2, anchor='w', text=txt, fill=INK, font=(*FONT, 9))
+
+        def mk_btn(x1, label, fill, fg, cmd, bw=62):
+            rr = self._round_path(x1, 9, x1 + bw, 35, 7, seg=6)
+            tg = f'fbx{x1}'
+            cv.create_polygon([v for p in rr for v in p], fill=fill, outline=fill, tags=tg)
+            cv.create_text(x1 + bw / 2, 22, text=label, fill=fg, font=(*FONT, 9), tags=tg)
+            cv.tag_bind(tg, '<Button-1>', lambda e: cmd())
+
+        if n > 0:
+            mk_btn(w - 150, '全部改', BRAND, '#FFFFFF', self._apply_fix_all)
+        else:
+            mk_btn(w - 172, '记入词库', BRAND, '#FFFFFF', self._confirm_add_rule, bw=72)
+        mk_btn(w - 82, '不用', '#EDF2F9', BRAND, self._close_fix_prompt)
+
+    def _confirm_add_rule(self):
+        a = getattr(self, '_fix_a', '')
+        b = getattr(self, '_fix_b', '')
+        self._close_fix_prompt()
+        if not a or not b:
+            return
+        self._add_dict_rule(a, b)
+        self._status(f'已记入词库：「{self._short(a, 8)}」→「{self._short(b, 8)}」', BRAND)
+
+    def _apply_fix_all(self):
+        a = getattr(self, '_fix_a', '')
+        b = getattr(self, '_fix_b', '')
+        self._close_fix_prompt()
+        if not a or not b:
+            return
+        try:
+            self.text.edit_separator()
+            cnt = 0
+            idx = '1.0'
+            _is_en = bool(re.fullmatch(r'[A-Za-z]{2,}', a))
+            while True:
+                pos = self.text.search(a, idx, stopindex='end')
+                if not pos:
+                    break
+                if _is_en:
+                    # 英文整词：前后不能紧挨英文字母（Tk 的搜索不认 \m..\M，这里自己判）
+                    pv = self.text.get(f'{pos}-1c', pos) if self.text.compare(pos, '>', '1.0') else ''
+                    nx = self.text.index(f'{pos}+{len(a)}c')
+                    nv = self.text.get(nx, f'{nx}+1c') if self.text.compare(nx, '<', 'end-1c') else ''
+                    if (pv.isascii() and pv.isalpha()) or (nv.isascii() and nv.isalpha()):
+                        idx = f'{pos}+1c'
+                        continue
+                end = f'{pos}+{len(a)}c'
+                self.text.delete(pos, end)
+                self.text.insert(pos, b)
+                idx = f'{pos}+{len(b)}c'
+                cnt += 1
+            self.text.edit_separator()
+            if cnt:
+                self._status(f'已全改 {cnt} 处「{self._short(a,8)}」→「{self._short(b,8)}」，并记入词库', BRAND)
+                self._add_dict_rule(a, b)
+            self._update_stats()
+            self._sync_prev_text()
+        except Exception:
+            pass
+
+    def _add_dict_rule(self, a, b):
+        try:
+            still_there = True
+            if [a, b] not in self.rules:
+                self.rules.append([a, b])
+                save_rules(self.rules)
+                if self.ids.get('dict_btn') is not None:
+                    self.c.itemconfig(self.ids['dict_btn'], text=f'词库({len(self.rules)})')
+        except Exception:
+            pass
+
+    def _apply_rule_in_text(self, a, b):
+        """按一条规则改正文里所有出现的地方（词库窗口加规则时同步改已说完的正文）"""
+        try:
+            if not a or not b or a == b:
+                return 0
+            t = self.text.get('1.0', 'end-1c')
+            if a not in t:
+                return 0
+            self.text.edit_separator()
+            cnt = 0
+            idx = '1.0'
+            while True:
+                pos = self.text.search(a, idx, stopindex='end')
+                if not pos:
+                    break
+                end = f'{pos}+{len(a)}c'
+                self.text.delete(pos, end)
+                self.text.insert(pos, b)
+                idx = f'{pos}+{len(b)}c'
+                cnt += 1
+            self.text.edit_separator()
+            if cnt:
+                self._update_stats()
+                self._sync_prev_text()
+            return cnt
+        except Exception:
+            return 0
+
+    def _txt_off(self, idx):
+        """index → 距文首的字符偏移（Tk count 有时返回 tuple）"""
+        try:
+            c = self.text.count('1.0', idx)
+            if isinstance(c, (tuple, list)):
+                c = c[0] if c else 0
+            return int(c or 0)
+        except Exception:
+            return 0
+
+    def _on_text_key(self, e):
+        # 敲键前若文本框里有选中的字 → 记下（这个字会替换选区 = 一次明确的更正）
+        # 后面继续敲的键不要把记录清掉（“选中→改”常是逐字母敲的，比如选 CPU 敲 G P U）
+        try:
+            r = self.text.tag_ranges('sel')
+            if r and len(r) >= 2:
+                self._sel_repl = self.text.get(str(r[0]), str(r[1]))
+                self._sel_off = self._txt_off(str(r[0]))
+                self._sel_active = True
+        except Exception:
+            pass
+        if self.state_ == "recording":
+            self.stop_rec()
+
+    def _on_text_click(self, e):
+        if self.state_ == "recording":
+            self.stop_rec()
+
+    # ---------- 选中文字拖动移动 / 鼠标粘贴 ----------
+    def _sel_range(self):
+        try:
+            r = self.text.tag_ranges('sel')
+            if r and len(r) >= 2:
+                return str(r[0]), str(r[1])
+        except Exception:
+            pass
+        return None
+
+    def _on_text_press(self, e):
+        self._drag_sel = None
+        self._drag_xy = None
+        self._drag_moved = False
+        r = self._sel_range()
+        if not r:
+            return None
+        try:
+            idx = self.text.index(f'@{e.x},{e.y}')
+            a, b = r
+            if self.text.compare(a, '<=', idx) and self.text.compare(idx, '<', b):
+                self._drag_sel = (a, b)
+                self._drag_xy = (e.x, e.y)
+                try:
+                    self.text.focus_set()
+                except Exception:
+                    pass
+                return 'break'      # 让默认的“划选”别动，先当拖动候选
+        except Exception:
+            pass
+        return None
+
+    def _on_text_drag(self, e):
+        if not getattr(self, '_drag_sel', None):
+            return None
+        x0, y0 = self._drag_xy
+        if abs(e.x - x0) + abs(e.y - y0) >= 6:
+            self._drag_moved = True
+            try:
+                self.text.config(cursor='fleur')
+            except Exception:
+                pass
+        return 'break'
+
+    def _on_text_release(self, e):
+        sel = getattr(self, '_drag_sel', None)
+        moved = getattr(self, '_drag_moved', False)
+        self._drag_sel = None
+        try:
+            self.text.config(cursor='xterm')
+        except Exception:
+            pass
+        if not sel:
+            return None
+        a, b = sel
+        try:
+            idx = self.text.index(f'@{e.x},{e.y}')
+        except Exception:
+            idx = None
+        if not moved or idx is None:
+            # 只是点了一下选区内：光标落到点击处、取消选中（和普通点击一致）
+            try:
+                self.text.tag_remove('sel', '1.0', 'end')
+                if idx is not None:
+                    self.text.mark_set('insert', idx)
+                self.text.focus_set()
+            except Exception:
+                pass
+            return 'break'
+        try:
+            self._move_sel_to(a, b, idx)
+        except Exception:
+            pass
+        return 'break'
+
+    def _move_sel_to(self, a, b, tgt):
+        """把选中的文字挪到 tgt 位置（前移/后移都行）"""
+        txt = self.text.get(a, b)
+        if not txt:
+            return
+        s_off = self._txt_off(a)
+        e_off = self._txt_off(b)
+        t_off = self._txt_off(tgt)
+        if s_off <= t_off <= e_off:      # 拖到自己身上：不算移动
+            return
+        self.text.edit_separator()
+        self.text.delete(a, b)
+        if t_off > e_off:
+            t_off -= (e_off - s_off)
+        ins = self.text.index(f'1.0+{t_off}c')
+        self.text.insert(ins, txt)
+        self.text.edit_separator()
+        new_b = self.text.index(f'1.0+{t_off + len(txt)}c')
+        self.text.tag_remove('sel', '1.0', 'end')
+        self.text.tag_add('sel', ins, new_b)
+        self.text.mark_set('insert', new_b)
+        self.text.focus_set()
+        self._sync_prev_text()
+        self._update_stats()
+
+    def _paste_clip(self, index=None):
+        """把剪贴板文字粘贴进来（先在 index 处放光标；有选区就先替换选区）"""
+        try:
+            data = self.clipboard_get()
+        except Exception:
+            return
+        if not data:
+            return
+        try:
+            r = self._sel_range()
+            if r:
+                index = r[0]
+                self.text.delete(r[0], r[1])
+            if index is not None:
+                self.text.mark_set('insert', index)
+            self.text.edit_separator()
+            self.text.insert('insert', data)
+            self.text.edit_separator()
+            self.text.see('insert')
+            self.text.focus_set()
+            self._update_stats()
+            self._sync_prev_text()
+        except Exception:
+            pass
+
+    def _on_text_mid(self, e):
+        """鼠标滚轮按下（中键）→ 粘贴到光标/点击处"""
+        try:
+            idx = self.text.index(f'@{e.x},{e.y}')
+        except Exception:
+            idx = None
+        self._paste_clip(idx)
+        return 'break'
+
+    def _text_menu(self, e):
+        """鼠标右键菜单（左键点菜单项即可粘贴/复制）"""
+        try:
+            idx = self.text.index(f'@{e.x},{e.y}')
+        except Exception:
+            idx = None
+        try:
+            m = tk.Menu(self, tearoff=0)
+            m.add_command(label='剪切', command=lambda: self.text.event_generate('<<Cut>>'))
+            m.add_command(label='复制', command=lambda: self.text.event_generate('<<Copy>>'))
+            m.add_command(label='粘贴', command=lambda: self._paste_clip(idx))
+            m.add_separator()
+            m.add_command(label='全选', command=lambda: self.text.tag_add('sel', '1.0', 'end'))
+            m.add_command(label='清空', command=self._clear)
+            m.tk_popup(e.x_root, e.y_root)
+        except Exception:
+            pass
+
+    # ---------- 工具按钮 ----------
+    def _do_copy(self, silent=False):
+        s = self.text.get('1.0', 'end-1c')
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(s)
+            self.update_idletasks()
+            if not silent:
+                self._status(f"已复制 {len(s)} 字到剪贴板", BRAND)
+        except Exception as e:
+            if not silent:
+                self._status("复制失败：" + str(e), ACCENT)
+
+    def _copy_all(self):
+        self._do_copy()
+
+    def _clear(self):
+        self.text.delete('1.0', 'end')
+        self._sync_prev_text()
+        self._draft_clear()
+        self._update_stats()
+        self._status("文字区已清空")
+
+    def _font(self, delta):
+        self.font_size = max(10, min(20, self.font_size + delta))
+        self.text.configure(font=(*FONT, self.font_size))
+        self.settings["font_size"] = self.font_size
+        save_settings(self.settings)
+        self._status(f"正文字号：{self.font_size} pt")
+
+    # ---------- 词库 ----------
+    def _dict(self):
+        self._close_popup()
+        old = getattr(self, '_dict_win', None)
+        if old is not None:
+            try:
+                if old.winfo_exists():
+                    old.deiconify()
+                    old.lift()
+                    old.focus_force()
+                    return
+            except Exception:
+                pass
+        win = tk.Toplevel(self)
+        self._dict_win = win
+        win.configure(bg='#FFFFFF')
+        win.title("纠错词库（错的写法 → 对的写法）")
+        win.geometry("560x420")
+        lb = tk.Listbox(win, font=(*FONT, 11), bg='#F7F9FC', fg=INK,
+                        selectbackground=BRAND, selectforeground='#FFFFFF',
+                        highlightthickness=1, highlightbackground=LINE, bd=0, activestyle='none')
+        lb.pack(fill='both', expand=True, padx=10, pady=8)
+
+        def refresh():
+            lb.delete(0, 'end')
+            for a, b in self.rules:
+                lb.insert('end', f'{a}   →   {b}')
+
+        refresh()
+        row = tk.Frame(win, bg='#FFFFFF', padx=10, pady=4)
+        row.pack(fill='x')
+        e1 = tk.Entry(row, width=14, font=(*FONT, 11), bg='#F7F9FC', fg=INK, insertbackground=BRAND,
+                      relief='flat', highlightthickness=1, highlightbackground=BRAND)
+        e1.pack(side='left')
+        tk.Label(row, text='→', bg='#FFFFFF', fg=INK, font=(*FONT, 12)).pack(side='left', padx=4)
+        e2 = tk.Entry(row, width=22, font=(*FONT, 11), bg='#F7F9FC', fg=INK, insertbackground=BRAND,
+                      relief='flat', highlightthickness=1, highlightbackground=BRAND)
+        e2.pack(side='left')
+
+        def set_btn():
+            self.c.itemconfig(self.ids['dict_btn'], text=f'词库({len(self.rules)})')
+
+        def add():
+            a = e1.get().strip()
+            b = e2.get().strip()
+            if not a or not b:
+                return
+            if a == b:
+                return
+            if [a, b] not in self.rules:
+                self.rules.append([a, b])
+                save_rules(self.rules)
+                set_btn()
+            n = self._apply_rule_in_text(a, b)      # 正文里已说完的也跟着改
+            if n:
+                self._status(f'词库已加，正文同步改了 {n} 处「{self._short(a, 8)}」→「{self._short(b, 8)}」', BRAND)
+            e1.delete(0, 'end')
+            e2.delete(0, 'end')
+            refresh()
+
+        def delete():
+            sel = lb.curselection()
+            if sel:
+                self.rules.pop(sel[0])
+                save_rules(self.rules)
+                set_btn()
+                refresh()
+
+        tk.Button(row, text='添加', command=add, bg=BRAND, fg='#FFFFFF',
+                  font=(*FONT, 10, 'bold'), relief='flat').pack(side='left', padx=6)
+        tk.Button(win, text='删除选中', command=delete, bg=ACCENT, fg='#FFFFFF',
+                  font=(*FONT, 10, 'bold'), relief='flat').pack(pady=(0, 8))
+
+    # ---------- 键盘 / 动画 ----------
+    def _bind_keys(self):
+        def esc(e):
+            self._close_popup()
+            self._close_fix_prompt()
+            if self._maximized:
+                self._toggle_max()
+        self.bind('<Escape>', esc)
+
+    def _tick(self):
+        wave_bottom = self.H - 82          # 面板脚底 y2-12（之前写死 538，窗口高度变了就跑位）
+        if self.rec and self.state_ == "recording":
+            lv = min(1.0, getattr(self.recorder, "level", 0.0) * 14)
+            for i, it in enumerate(self.wave):
+                x1, _, x2, _ = self.c.coords(it)
+                hh = max(2, int(2 + lv * 12 * (0.4 + 0.6 * abs(math.sin(i * 0.7 + time.time() * 8)))))
+                self.c.coords(it, x1, wave_bottom - hh, x2, wave_bottom)
+                self.c.itemconfig(it, fill=random.choice(['#D97970', ACCENT, ACCENT_L]))
+            try:
+                el = int(time.time() - self._rec_t0)
+                self.c.itemconfig(self.ids['hud'], text=f'● 录音中 · {el//60:02d}:{el%60:02d}')
+            except Exception:
+                pass
+        else:
+            for it in self.wave:
+                self.c.itemconfig(it, fill='#AFC0D4')
+        self.after(140, self._tick)
+
+    def _on_close(self):
+        try:
+            if self.recorder.stream is not None:
+                self.recorder.stop()
+        except Exception:
+            pass
+        self.destroy()
+
+
+if __name__ == '__main__':
+    BusinessVoice().mainloop()
