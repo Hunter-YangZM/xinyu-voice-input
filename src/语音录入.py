@@ -55,6 +55,8 @@ CONVOS_PATH = os.path.join(BASE_DIR, "对话记录.json")   # 对话记录（发
 DRAFT_PATH = os.path.join(BASE_DIR, "草稿.txt")         # 当前输入框自动保存的草稿（意外中断保护）
 VERSION = "0.1.3"
 SR = 16000
+LANG_OPTIONS = [("zh", "中文"), ("en", "English"), ("auto", "自动"), ("ja", "日本語"), ("ko", "한국어"), ("yue", "粤语")]
+_LANG_CODE = "zh"
 
 # 消息/意见反馈服务（公告 + 意见与建议）：
 #   地址不写进公开源码/仓库 —— 打包时构建脚本把地址混淆后写进下面 _VI_B64（发布包里没有明文地址）；
@@ -234,12 +236,35 @@ def get_recognizer():
     with _rec_lock:
         if _rec is None:
             import sherpa_onnx
-            kw = dict(model=MODEL, tokens=TOKENS, num_threads=4, use_itn=True, language="zh")
+            kw = dict(model=MODEL, tokens=TOKENS, num_threads=4, use_itn=True, language=_LANG_CODE)
             try:
                 _rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(provider=_cuda_provider(), **kw)
             except Exception:
                 _rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(provider="cpu", **kw)
         return _rec
+
+
+def set_language_code(code, rebuild=True):
+    """换识别语言（zh / en / auto / ja / ko / yue）；rebuild=True 时销毁并重建识别器让新语言生效"""
+    global _LANG_CODE, _rec
+    if not any(code == c for c, _ in LANG_OPTIONS):
+        code = "zh"
+    if code == _LANG_CODE:
+        return
+    _LANG_CODE = code
+    if rebuild:
+        with _decode_lock:
+            _rec = None
+            try:
+                import gc
+                gc.collect()
+                gc.collect()
+            except Exception:
+                pass
+            try:
+                get_recognizer()
+            except Exception:
+                pass
 
 
 def _vad_blocks(audio, sr, max_sec=CHUNK_SEC):
@@ -325,7 +350,13 @@ def transcribe(audio, sr):
             t = stream.result.text.strip()
             if t:
                 parts.append(t)
-        return ''.join(parts)
+        # 分块拼接：英文块之间如果直接粘（字母接字母）就补一个空格，中文不加
+        out = ''
+        for t in parts:
+            if out and t and out[-1].isascii() and out[-1].isalnum() and t[0].isascii() and t[0].isalnum():
+                out += ' '
+            out += t
+        return out
 
 
 def recycle_recognizer():
@@ -494,6 +525,10 @@ class BusinessVoice(tk.Tk):
         # ---- 数据 / 状态 ----
         self.settings = load_settings()
         self.font_size = int(self.settings.get("font_size", 13))
+        self.language = str(self.settings.get("language") or "zh")
+        if not any(self.language == c for c, _ in LANG_OPTIONS):
+            self.language = "zh"
+        set_language_code(self.language, rebuild=False)
         self.rules = load_rules()
         self.convos, _cur = load_convos()
         self.cur_id = _cur if any(c["id"] == _cur for c in self.convos) else None
@@ -1371,6 +1406,15 @@ class BusinessVoice(tk.Tk):
             c.addtag_withtag('recbtn', it)
         c.tag_bind('recbtn', '<Button-1>', lambda e: self.toggle())
 
+        # 识别语言（中文 / English / 自动 …）——太窄就不画
+        if avail >= 640:
+            self.ids['langbtn'] = c.create_text(_bx1 + _bw + S(14), 77, anchor='w',
+                                                text='语言：%s ▾' % self._lang_name(),
+                                                fill=INK2, font=(*FONT, 10), tags='langbtn')
+            c.tag_bind('langbtn', '<Button-1>', lambda e: self._show_langs(e))
+        else:
+            self.ids.pop('langbtn', None)
+
         # 复选框（靠主区右边；太窄就不画它了，省得和按钮打挤）
         if avail >= 640:
             _c_col = BRAND if self.auto_copy else '#C7D0DC'
@@ -1398,6 +1442,62 @@ class BusinessVoice(tk.Tk):
         except Exception:
             pass
         self._status('自动复制到剪贴板：' + ('已开启' if self.auto_copy else '已关闭'))
+
+    def _lang_name(self):
+        for c, n in LANG_OPTIONS:
+            if c == getattr(self, "language", "zh"):
+                return n
+        return "中文"
+
+    def _show_langs(self, e=None):
+        if getattr(self, '_pop', None) is not None:
+            self._close_popup()
+            return
+        self._close_popup()
+        opts = LANG_OPTIONS
+        pop = tk.Toplevel(self)
+        pop.overrideredirect(True)
+        w, h = 168, 30 * len(opts) + 12
+        try:
+            x, y = int(e.x_root), int(e.y_root) + 6
+        except Exception:
+            x = self.winfo_rootx() + self.sidew + 280
+            y = self.winfo_rooty() + 100
+        x = min(max(10, x), max(10, self.winfo_screenwidth() - w - 10))
+        y = min(max(10, y), max(10, self.winfo_screenheight() - h - 10))
+        pop.geometry(f'{w}x{h}+{x}+{y}')
+        cv = tk.Canvas(pop, width=w, height=h, bg='#FFFFFF', bd=0,
+                       highlightthickness=1, highlightbackground=LINE)
+        cv.pack()
+        cv.create_rectangle(1, 1, w - 1, h - 1, fill='#FFFFFF', outline='')
+
+        def pick(code, name):
+            self.language = code
+            try:
+                self.c.itemconfig(self.ids['langbtn'], text='语言：%s ▾' % name)
+            except Exception:
+                pass
+            try:
+                self.settings["language"] = code
+                save_settings(self.settings)
+            except Exception:
+                pass
+            self._close_popup()
+            self._status('识别语言：' + name + ('（自动判断）' if code == 'auto' else ''))
+            threading.Thread(target=set_language_code, args=(code,), daemon=True).start()
+
+        for i, (code, name) in enumerate(opts):
+            yy = 19 + i * 30
+            txt = ('● ' if code == getattr(self, "language", "zh") else '    ') + name
+            t = cv.create_text(14, yy, anchor='w', text=txt, fill='#35435A',
+                               font=(*FONT, 10), tags=f'pl{i}')
+            cv.tag_bind(f'pl{i}', '<Enter>', lambda ev, t=t, c=cv: c.itemconfig(t, fill=BRAND))
+            cv.tag_bind(f'pl{i}', '<Leave>', lambda ev, t=t, c=cv: c.itemconfig(t, fill='#35435A'))
+            cv.tag_bind(f'pl{i}', '<Button-1>', lambda ev, cd=code, nm=name: pick(cd, nm))
+        pop.bind('<Escape>', lambda ev: self._close_popup())
+        pop.bind('<FocusOut>', lambda ev: self._close_popup())
+        pop.focus_force()
+        self._pop = pop
 
     def _show_devices(self):
         if getattr(self, '_pop', None) is not None:   # 已经开着 → 再点箭头就收起
