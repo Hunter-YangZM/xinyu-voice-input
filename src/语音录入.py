@@ -267,9 +267,12 @@ def set_language_code(code, rebuild=True):
                 pass
 
 
-def _vad_blocks(audio, sr, max_sec=CHUNK_SEC):
-    """VAD 按语音段/停顿切长音频，相邻语音段归并成 ≤max_sec 的块（与语言、语速无关）；
-    切不出（VAD 缺/没检出语音）返回 None"""
+PARA_GAP = 1.5   # 语音段之间停顿 ≥ 这个（秒）→ 文本里另起一段（换行）
+
+
+def _vad_ranges(audio, sr, max_sec=CHUNK_SEC, para_gap=PARA_GAP):
+    """VAD 按语音段/停顿切长音频：相邻语音段归并成 ≤max_sec 的块；遇到长停顿(≥para_gap)另起段。
+    返回 [(start, end, new_para_before), ...]；VAD 跑通但没检出语音 → []；VAD 异常 → None"""
     try:
         import sherpa_onnx
         cfg = sherpa_onnx.VadModelConfig()
@@ -297,19 +300,31 @@ def _vad_blocks(audio, sr, max_sec=CHUNK_SEC):
         if not segs:
             return []          # VAD 跑通了但没检出一句语音 → 不硬切去猜（上层返回空 = 没听清）
         m = int(max_sec * sr)
-        blocks = []
+        gap_n = int(para_gap * sr)
+        out = []
         st, en = segs[0]
+        new_para = False
         for s2, e2 in segs[1:]:
-            if e2 - st <= m:
+            hard = (s2 - en) >= gap_n
+            if e2 - st <= m and not hard:
                 en = e2
             else:
-                blocks.append(audio[st:en])
+                out.append((st, en, new_para))
                 st, en = s2, e2
-        blocks.append(audio[st:en])
-        blocks = [b for b in blocks if len(b) > 0]
-        return blocks
+                new_para = hard
+        out.append((st, en, new_para))
+        out = [(s, e, p) for s, e, p in out if e > s]
+        return out
     except Exception:
         return None
+
+
+def _vad_blocks(audio, sr, max_sec=CHUNK_SEC):
+    """兼容旧调用：只要 VAD 切出来的音频块"""
+    rr = _vad_ranges(audio, sr, max_sec)
+    if rr is None:
+        return None
+    return [audio[s:e] for s, e, _ in rr]
 
 
 def _split_audio(audio, sr, max_sec=CHUNK_SEC):
@@ -340,8 +355,18 @@ def _split_audio(audio, sr, max_sec=CHUNK_SEC):
 def transcribe(audio, sr):
     with _decode_lock:
         rec = get_recognizer()
-        parts = []
-        for seg in _split_audio(audio, sr):
+        n = len(audio)
+        m = int(CHUNK_SEC * sr)
+        if n > m and m > 0:
+            rr = _vad_ranges(audio, sr)
+            if rr is None:
+                blocks = [(seg, False) for seg in _split_audio(audio, sr)]
+            else:
+                blocks = [(audio[s:e], p) for s, e, p in rr]
+        else:
+            blocks = [(audio, False)]
+        items = []
+        for seg, para in blocks:
             if len(seg) == 0:
                 continue
             stream = rec.create_stream()
@@ -349,12 +374,15 @@ def transcribe(audio, sr):
             rec.decode_stream(stream)
             t = stream.result.text.strip()
             if t:
-                parts.append(t)
-        # 分块拼接：英文块之间如果直接粘（字母接字母）就补一个空格，中文不加
+                items.append((t, para))
+        # 拼接：长停顿处换行（段落）；英文块粘一起就补空格；中文不加
         out = ''
-        for t in parts:
-            if out and t and out[-1].isascii() and out[-1].isalnum() and t[0].isascii() and t[0].isalnum():
-                out += ' '
+        for t, para in items:
+            if out:
+                if para:
+                    out += '\n'
+                elif out[-1].isascii() and out[-1].isalnum() and t[0].isascii() and t[0].isalnum():
+                    out += ' '
             out += t
         return out
 
