@@ -98,6 +98,119 @@ def _http_json(url, payload=None, timeout=4):
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 
+
+# ---------------- 截屏（Ctrl+Alt+A，QQ 那种框选截图） ----------------
+def _grab_screen_bgra():
+    """整屏抓图：返回 numpy (h, w, 4) BGRA（top-down）"""
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    try:
+        user32.SetProcessDPIAware()
+    except Exception:
+        pass
+    w = int(user32.GetSystemMetrics(0))
+    h = int(user32.GetSystemMetrics(1))
+    hdc = user32.GetDC(0)
+    memdc = gdi32.CreateCompatibleDC(hdc)
+    bmp = gdi32.CreateCompatibleBitmap(hdc, w, h)
+    gdi32.SelectObject(memdc, bmp)
+    SRCCOPY = 0x00CC0020
+    gdi32.BitBlt(memdc, 0, 0, w, h, hdc, 0, 0, SRCCOPY)
+
+    class BMIH(ctypes.Structure):
+        _fields_ = [('biSize', wintypes.DWORD), ('biWidth', wintypes.LONG), ('biHeight', wintypes.LONG),
+                    ('biPlanes', wintypes.WORD), ('biBitCount', wintypes.WORD), ('biCompression', wintypes.DWORD),
+                    ('biSizeImage', wintypes.DWORD), ('biXPelsPerMeter', wintypes.LONG),
+                    ('biYPelsPerMeter', wintypes.LONG), ('biClrUsed', wintypes.DWORD),
+                    ('biClrImportant', wintypes.DWORD)]
+
+    bmi = BMIH()
+    bmi.biSize = ctypes.sizeof(BMIH)
+    bmi.biWidth = w
+    bmi.biHeight = -h          # 负数 = top-down 行序
+    bmi.biPlanes = 1
+    bmi.biBitCount = 32
+    bmi.biCompression = 0      # BI_RGB
+    buf = ctypes.create_string_buffer(w * h * 4)
+    gdi32.GetDIBits(memdc, bmp, 0, h, buf, ctypes.byref(bmi), 0)
+    try:
+        gdi32.DeleteObject(bmp)
+        gdi32.DeleteDC(memdc)
+        user32.ReleaseDC(0, hdc)
+    except Exception:
+        pass
+    arr = np.frombuffer(buf.raw, dtype=np.uint8).reshape(h, w, 4).copy()
+    return arr
+
+
+def _png_bytes(arr):
+    """BGRA(或 RGB) 数组 → PNG 字节"""
+    import zlib
+    import struct
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    rgb = arr[:, :, [2, 1, 0]] if arr.shape[2] >= 3 else arr
+    rows = b''.join(b'\x00' + rgb[y].tobytes() for y in range(h))
+
+    def chunk(tag, data):
+        return (struct.pack('>I', len(data)) + tag + data +
+                struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff))
+
+    sig = bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    return (sig +
+            chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) +
+            chunk(b'IDAT', zlib.compress(rows, 6)) +
+            chunk(b'IEND', b''))
+
+
+def _copy_bgra_to_clipboard(arr):
+    """把截到的图放进剪贴板（CF_DIB，Ctrl+V 能粘出来）"""
+    import ctypes
+    import struct
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    bgra = arr
+    if bgra.shape[2] == 3:
+        bgra = np.dstack([bgra[:, :, ::-1], np.full((h, w, 1), 255, np.uint8)])
+    pixels = bgra[::-1].tobytes()          # DIB 是 bottom-up
+    header = struct.pack('<IiiHHIIiiII', 40, w, h, 1, 32, 0, len(pixels), 0, 0, 0, 0)
+    data = header + pixels
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    CF_DIB = 8
+    opened = False
+    for _ in range(20):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.05)
+    if not opened:
+        return False
+    try:
+        user32.EmptyClipboard()
+        hmem = kernel32.GlobalAlloc(0x0002, len(data))   # GMEM_MOVEABLE
+        if not hmem:
+            return False
+        p = kernel32.GlobalLock(hmem)
+        ctypes.memmove(p, data, len(data))
+        kernel32.GlobalUnlock(hmem)
+        user32.SetClipboardData(CF_DIB, hmem)
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            user32.CloseClipboard()
+        except Exception:
+            pass
+
 _rec = None
 _rec_lock = threading.Lock()
 _decode_lock = threading.Lock()
@@ -375,14 +488,11 @@ def transcribe(audio, sr):
             t = stream.result.text.strip()
             if t:
                 items.append((t, para))
-        # 拼接：长停顿处换行（段落）；英文块粘一起就补空格；中文不加
+        # 拼接：接着后面写（不自动换行）；英文块粘一起就补空格；中文不加
         out = ''
         for t, para in items:
-            if out:
-                if para:
-                    out += '\n'
-                elif out[-1].isascii() and out[-1].isalnum() and t[0].isascii() and t[0].isalnum():
-                    out += ' '
+            if out and out[-1].isascii() and out[-1].isalnum() and t[0].isascii() and t[0].isalnum():
+                out += ' '
             out += t
         return out
 
@@ -642,10 +752,17 @@ class BusinessVoice(tk.Tk):
             u = ctypes.windll.user32
             if not u.RegisterHotKey(None, 0x51A1, 0x0001, 0x20):   # MOD_ALT + VK_SPACE（Alt+空格）
                 return
+            try:
+                u.RegisterHotKey(None, 0x51A2, 0x0003, 0x41)       # MOD_CONTROL + MOD_ALT + A（截屏）
+            except Exception:
+                pass
             msg = wintypes.MSG()
             while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 if msg.message == 0x0312:                            # WM_HOTKEY
-                    self.ui_q.put(("hotkey",))
+                    if msg.wParam == 0x51A2:
+                        self.ui_q.put(("snip",))
+                    else:
+                        self.ui_q.put(("hotkey",))
         except Exception:
             pass
 
@@ -2160,6 +2277,8 @@ class BusinessVoice(tk.Tk):
                     self._apply_preview(item[1])
                 elif kind == "hotkey":
                     self.toggle()
+                elif kind == "snip":
+                    self._start_snip()
                 elif kind == "notify":
                     lst = item[1] if isinstance(item[1], list) else [item[1]]
                     if lst != getattr(self, 'notify_list', None):
@@ -2802,6 +2921,116 @@ class BusinessVoice(tk.Tk):
         self.settings["font_size"] = self.font_size
         save_settings(self.settings)
         self._status(f"正文字号：{self.font_size} pt")
+
+    # ---------- 截屏（Ctrl+Alt+A，QQ 那种框选截图） ----------
+    def _start_snip(self):
+        try:
+            if getattr(self, '_snip_win', None) is not None:
+                return
+            arr = _grab_screen_bgra()
+            self._snip_arr = arr
+            h, w = arr.shape[0], arr.shape[1]
+            d = os.path.join(BASE_DIR, "截图")
+            os.makedirs(d, exist_ok=True)
+            tmp = os.path.join(d, "_tmp_preview.png")
+            with open(tmp, "wb") as f:
+                f.write(_png_bytes(arr))
+            img = tk.PhotoImage(file=tmp)
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+            top = tk.Toplevel(self)
+            self._snip_win = top
+            top.overrideredirect(True)
+            try:
+                top.attributes('-topmost', True)
+            except Exception:
+                pass
+            top.geometry(f"{w}x{h}+0+0")
+            cv = tk.Canvas(top, width=w, height=h, bd=0, highlightthickness=0,
+                           cursor='crosshair', bg='black')
+            cv.pack(fill='both', expand=True)
+            cv.create_image(0, 0, anchor='nw', image=img)
+            self._snip_img = img
+            self._snip_start = None
+            self._snip_rect = None
+            top.update()
+
+            def on_down(e):
+                self._snip_start = (e.x, e.y)
+                if self._snip_rect is not None:
+                    try:
+                        cv.delete(self._snip_rect)
+                    except Exception:
+                        pass
+                self._snip_rect = cv.create_rectangle(e.x, e.y, e.x, e.y,
+                                                      outline='#FF3B30', width=2)
+
+            def on_move(e):
+                if self._snip_start and self._snip_rect is not None:
+                    x0, y0 = self._snip_start
+                    cv.coords(self._snip_rect, x0, y0, e.x, e.y)
+
+            def on_up(e):
+                if not self._snip_start:
+                    return
+                x0, y0 = self._snip_start
+                x1, y1 = e.x, e.y
+                self._snip_start = None
+                ax, bx = min(x0, x1), max(x0, x1)
+                ay, by = min(y0, y1), max(y0, y1)
+                if bx - ax < 4 or by - ay < 4:
+                    return
+                self._snip_finish(ax, ay, bx, by)
+
+            def on_cancel(e=None):
+                self._snip_close()
+
+            cv.bind('<Button-1>', on_down)
+            cv.bind('<B1-Motion>', on_move)
+            cv.bind('<ButtonRelease-1>', on_up)
+            cv.bind('<Button-3>', on_cancel)
+            top.bind('<Escape>', on_cancel)
+            top.focus_force()
+        except Exception:
+            self._snip_close()
+            try:
+                self._status('截屏失败：' + traceback.format_exc(limit=1), ACCENT)
+            except Exception:
+                pass
+
+    def _snip_close(self):
+        w = getattr(self, '_snip_win', None)
+        if w is not None:
+            try:
+                w.destroy()
+            except Exception:
+                pass
+            self._snip_win = None
+        self._snip_start = None
+        self._snip_rect = None
+
+    def _snip_finish(self, ax, ay, bx, by):
+        try:
+            arr = self._snip_arr
+            crop = arr[ay:by, ax:bx].copy()
+            self._snip_close()
+            d = os.path.join(BASE_DIR, "截图")
+            os.makedirs(d, exist_ok=True)
+            fn = os.path.join(d, time.strftime("Screenshot_%Y%m%d_%H%M%S") + ".png")
+            with open(fn, "wb") as f:
+                f.write(_png_bytes(crop))
+            ok = _copy_bgra_to_clipboard(crop)
+            self._status('已截图 %d×%d，%s · 截图\\%s' %
+                         (bx - ax, by - ay, '已复制到剪贴板' if ok else '已存文件',
+                          os.path.basename(fn)), BRAND)
+        except Exception:
+            self._snip_close()
+            try:
+                self._status('截屏出错：' + traceback.format_exc(limit=1), ACCENT)
+            except Exception:
+                pass
 
     # ---------- 词库 ----------
     def _dict(self):
