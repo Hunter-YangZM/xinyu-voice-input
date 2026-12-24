@@ -4,7 +4,6 @@
 
 **Speech recognition**
 - Language selector (zh / en / auto / ja / ko / yue) in the top bar; switching rebuilds the recognizer in the background
-- Final-pass two-stage decode: FireRedASR-large (zh/en) + CT-transformer punctuation restoration (optional model packs); graceful fallback to SenseVoice when absent
 - Silence gate (rms < 0.01 → "no speech") to stop hallucinated words on silent recordings
 - Save-recording switch (`录音\rec_*.wav`) for collecting your own samples
 - Long-recording chunking simplified: merge speech segments up to 20 s only (no automatic paragraph newlines any more)
