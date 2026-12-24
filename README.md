@@ -39,6 +39,11 @@ Runs fully locally — no cloud APIs. Model is loaded once; long recordings are 
 ### Speech recognition
 - Click "● 开始说话" (Start speaking) or press **Ctrl+Space** to record; press again to stop — the final text appears immediately
 - Live **grey-text preview** while speaking (auto-scrolls when it reaches the bottom of the box); turns into final black text on stop
+- **Language selector** (top bar): 中文 / English / 自动 / 日本語 / 한국어 / 粤语 — tells the same SenseVoice model which language to decode
+- **Final-pass two-stage decode** (optional models): final text is decoded by FireRedASR-large (Chinese/English large model) and then punctuation-restored by a CT-transformer punctuation model; falls back to SenseVoice if the optional models are absent
+- **Silence gate**: near-silent recordings are rejected as "没听清" instead of hallucinating text
+- **Save-recording switch** (top bar): when on, each recording is saved as `录音\rec_YYYYmmdd_HHMMSS.wav`
+- **Ctrl+Alt+A region screenshot** (global hotkey): drag a rectangle to copy to clipboard (CF_DIB) and save `截图\Screenshot_*.png`
 - Offline local inference: SenseVoice-Small (fp32). Measured on an RTX 5060 Ti: 7.4 s of audio ≈ 50 ms (GPU), ≈ 440 ms (CPU)
 - Long recordings handled automatically: Silero VAD splits audio into speech segments (≤20 s per chunk, the official default); silence is not fed to the model; **memory stays flat no matter how long you dictate** (recognizer is recycled after every round)
 - Microphone selector in the top bar; also supports "内录" (system loopback / stereo mix) to transcribe what your computer plays
