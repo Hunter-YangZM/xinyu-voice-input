@@ -327,6 +327,16 @@ def apply_corrections(text, rules):
 CUDA_CONF = os.path.join(BASE_DIR, "cuda.conf")   # 显卡显存池策略：只按需扩、不翻倍扩
 CHUNK_SEC = 20.0    # 单次喂给模型的最长音频（秒）= sherpa-onnx 官方 silero-VAD 默认 max_speech_duration
 VAD_MODEL = os.path.join(MODEL_DIR, "silero_vad.onnx")
+# ---------- 定稿通道：FireRedASR-large(中英大模型) + ct-transformer 标点恢复 ----------
+# 文件：models\firered\{encoder.int8.onnx,decoder.int8.onnx,tokens.txt}、models\punct\model.onnx
+# 没这些文件（或加载失败）→ 自动退回 SenseVoice 的 transcribe()
+FINAL_DIR = os.path.join(MODEL_DIR, "firered")
+FINAL_PUNCT = os.path.join(MODEL_DIR, "punct", "model.onnx")
+_FINAL_ON = True
+_rec_fr = None
+_rec_fr_lock = threading.Lock()
+_punct = None
+_punct_lock = threading.Lock()
 
 
 def _cuda_provider():
@@ -413,19 +423,15 @@ def _vad_ranges(audio, sr, max_sec=CHUNK_SEC, para_gap=PARA_GAP):
         if not segs:
             return []          # VAD 跑通了但没检出一句语音 → 不硬切去猜（上层返回空 = 没听清）
         m = int(max_sec * sr)
-        gap_n = int(para_gap * sr)
         out = []
         st, en = segs[0]
-        new_para = False
         for s2, e2 in segs[1:]:
-            hard = (s2 - en) >= gap_n
-            if e2 - st <= m and not hard:
+            if e2 - st <= m:
                 en = e2
             else:
-                out.append((st, en, new_para))
+                out.append((st, en, False))
                 st, en = s2, e2
-                new_para = hard
-        out.append((st, en, new_para))
+        out.append((st, en, False))
         out = [(s, e, p) for s, e, p in out if e > s]
         return out
     except Exception:
@@ -510,6 +516,86 @@ def recycle_recognizer():
             get_recognizer()
         except Exception:
             pass
+
+
+def _get_punct():
+    """标点恢复模型（ct-transformer zh-en）；没有/失败 → None"""
+    global _punct
+    if _punct is not None:
+        return _punct
+    try:
+        if not os.path.isfile(FINAL_PUNCT):
+            return None
+        import sherpa_onnx
+        with _punct_lock:
+            if _punct is None:
+                cfg = sherpa_onnx.OfflinePunctuationConfig()
+                cfg.model.ct_transformer = FINAL_PUNCT
+                cfg.model.num_threads = 4
+                cfg.model.provider = "cpu"
+                _punct = sherpa_onnx.OfflinePunctuation(cfg)
+        return _punct
+    except Exception:
+        return None
+
+
+def transcribe_final(audio, sr):
+    """定稿识别：FireRedASR-large(中英) 解码 → ct-transformer 补标点。
+    模型文件不在 / 出错 → 返回 None（调用方退回 transcribe()）"""
+    global _rec_fr
+    if not _FINAL_ON:
+        return None
+    enc = os.path.join(FINAL_DIR, "encoder.int8.onnx")
+    dec = os.path.join(FINAL_DIR, "decoder.int8.onnx")
+    tok = os.path.join(FINAL_DIR, "tokens.txt")
+    if not (os.path.isfile(enc) and os.path.isfile(dec) and os.path.isfile(tok)):
+        return None
+    try:
+        import sherpa_onnx
+        with _rec_fr_lock:
+            if _rec_fr is None:
+                try:
+                    _rec_fr = sherpa_onnx.OfflineRecognizer.from_fire_red_asr(
+                        encoder=enc, decoder=dec, tokens=tok, num_threads=4,
+                        provider=_cuda_provider())
+                except Exception:
+                    _rec_fr = sherpa_onnx.OfflineRecognizer.from_fire_red_asr(
+                        encoder=enc, decoder=dec, tokens=tok, num_threads=4, provider="cpu")
+            fr = _rec_fr
+        with _decode_lock:
+            n = len(audio)
+            m = int(CHUNK_SEC * sr)
+            if n > m and m > 0:
+                rr = _vad_ranges(audio, sr)
+                blocks = ([audio[s:e] for s, e, _ in rr] if rr is not None
+                          else _split_audio(audio, sr))
+            else:
+                blocks = [audio]
+            parts = []
+            for seg in blocks:
+                if len(seg) == 0:
+                    continue
+                st = fr.create_stream()
+                st.accept_waveform(sr, np.asarray(seg, dtype=np.float32))
+                fr.decode_stream(st)
+                t = st.result.text.strip()
+                if t:
+                    parts.append(t)
+            out = ''
+            for t in parts:
+                if out and out[-1].isascii() and out[-1].isalnum() and t[0].isascii() and t[0].isalnum():
+                    out += ' '
+                out += t
+        if out:
+            p = _get_punct()
+            if p is not None:
+                try:
+                    out = p.add_punctuation(out)
+                except Exception:
+                    pass
+        return out
+    except Exception:
+        return None
 
 
 class Recorder:
@@ -638,14 +724,14 @@ class BusinessVoice(tk.Tk):
                       if f in fam), 'TkDefaultFont'),)
         F_MONO = (next((f for f in ['Consolas', 'DejaVu Sans Mono', 'Courier New']
                         if f in fam), 'TkFixedFont'),)
-        self.title("语音录入")
+        self.title("心屿•语音录入")
         try:
             _ico = os.path.join(BASE_DIR, "语音录入.ico")
             if os.path.isfile(_ico):
                 self.iconbitmap(_ico)
         except Exception:
             pass
-        self.overrideredirect(True)
+        self.overrideredirect(False)   # 普通窗口（任务栏按钮由系统原生管：点一下收、再点一下出）
         self.W, self.H = W, H
         self.side_open = True
         self.sidew = SW
@@ -655,7 +741,7 @@ class BusinessVoice(tk.Tk):
         self._maximized = False
         self._normal = None
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        self.geometry(f'{self.W}x{self.H}+{(sw - self.W) // 2}+{(sh - self.H) // 2}')
+        self._geom(f'{self.W}x{self.H}+{(sw - self.W) // 2}+{(sh - self.H) // 2}')
         self.c = tk.Canvas(self, width=self.W, height=self.H, bd=0,
                            highlightthickness=0, bg='#F7F9FC')
         self.c.pack()
@@ -707,7 +793,7 @@ class BusinessVoice(tk.Tk):
         self._load_devices()
 
         self._build_all()
-        self._make_tb_proxy()
+        # self._make_tb_proxy()   # 不再用代理窗口：改成普通窗口（系统原生任务栏按钮）
         self._status("正在加载本地模型…", INK2)
         self._bind_keys()
         # 拖边改窗口大小 + F11 全屏(最大化)
@@ -893,13 +979,13 @@ class BusinessVoice(tk.Tk):
         if self._resizing:
             return
         edge = ''
-        if e.y <= 6:
+        if e.y <= 9:
             edge += 'n'
-        elif e.y >= self.H - 7:
+        elif e.y >= self.H - 10:
             edge += 's'
-        if e.x <= 6:
+        if e.x <= 9:
             edge += 'w'
-        elif e.x >= self.W - 7:
+        elif e.x >= self.W - 10:
             edge += 'e'
         if edge != self._edge:
             self._edge = edge
@@ -915,13 +1001,13 @@ class BusinessVoice(tk.Tk):
     def _on_edge_press(self, e):
         # 不依赖先前的 <Motion>：按下时自己再判一次边（鼠标瞬移到边角再点也能中）
         edge = ''
-        if e.y <= 6:
+        if e.y <= 9:
             edge += 'n'
-        elif e.y >= self.H - 7:
+        elif e.y >= self.H - 10:
             edge += 's'
-        if e.x <= 6:
+        if e.x <= 9:
             edge += 'w'
-        elif e.x >= self.W - 7:
+        elif e.x >= self.W - 10:
             edge += 'e'
         if not edge or self.state_ == "recording":
             return
@@ -947,7 +1033,7 @@ class BusinessVoice(tk.Tk):
             nh = max(MINH, self._rh - dy)
             ny = self._wy + (self._rh - nh)
         self.W, self.H = nw, nh
-        self.geometry(f'{nw}x{nh}+{nx}+{ny}')
+        self._geom(f'{nw}x{nh}+{nx}+{ny}')
         if getattr(self, '_live_job', None) is None:
             try:
                 self._live_job = self.after(30, self._live_resize)
@@ -1010,13 +1096,13 @@ class BusinessVoice(tk.Tk):
         if self._maximized and self._normal:
             self.W, self.H, gx, gy = self._normal
             self._maximized = False
-            self.geometry(f'{self.W}x{self.H}+{gx}+{gy}')
+            self._geom(f'{self.W}x{self.H}+{gx}+{gy}')
         else:
             sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
             self._normal = (self.W, self.H, self.winfo_x(), self.winfo_y())
             self._maximized = True
             self.W, self.H = sw, sh
-            self.geometry(f'{sw}x{sh}+0+0')
+            self._geom(f'{sw}x{sh}+0+0')
         self.after(60, self._rebuild_ui)
 
     def _toggle_side(self):
@@ -1033,7 +1119,7 @@ class BusinessVoice(tk.Tk):
         else:
             self.sidew = 0
             self.W = max(MINW, self.W - SW)
-        self.geometry(f'{self.W}x{self.H}+{x}+{y}')
+        self._geom(f'{self.W}x{self.H}+{x}+{y}')
         self._rebuild_ui()
 
     # ---------- 圆角基础 ----------
@@ -1135,6 +1221,58 @@ class BusinessVoice(tk.Tk):
                 u.SetWindowRgn(ctypes.c_void_p(h), ctypes.c_void_p(rgn), True)
         except Exception:
             pass
+        try:
+            self._strip_chrome()        # 去掉系统标题栏/边框（保持普通窗口 → 任务栏原生可用）
+        except Exception:
+            pass
+
+    def _win_hwnd(self):
+        import ctypes
+        u = ctypes.windll.user32
+        u.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        u.GetAncestor.restype = ctypes.c_void_p
+        return u.GetAncestor(self.winfo_id(), 2) or self.winfo_id()
+
+    def _geom(self, spec):
+        """设窗口位置/大小：直接 Win32 SetWindowPos。
+        Tk 的 wm geometry 会按旧 border 给窗口多算 16px、且混合“尺寸+位置”时位置不生效
+        （拖上边 → 下边动；拖左边 → 右边动）→ 所以自己算、自己设。"""
+        try:
+            import re
+            import ctypes
+            s = str(spec).strip().replace('+-', '-')
+            w = h = x = y = None
+            m = re.search(r'(\d+)x(\d+)', s)
+            if m:
+                w, h = int(m.group(1)), int(m.group(2))
+            m = re.search(r'([+-]\d+)([+-]\d+)$', s)
+            if m:
+                x, y = int(m.group(1)), int(m.group(2))
+            flags = 0x0004 | 0x0010                    # NOZORDER | NOACTIVATE
+            if x is None:
+                flags |= 0x0002                        # NOMOVE
+                x = y = 0
+            if w is None:
+                flags |= 0x0001                        # NOSIZE
+                w = h = 0
+            u = ctypes.windll.user32
+            u.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p] + [ctypes.c_int] * 4 + [ctypes.c_uint]
+            u.SetWindowPos(ctypes.c_void_p(self._win_hwnd()), None, x, y, w, h, flags)
+        except Exception:
+            pass
+
+    def _win_trim(self):
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            u.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            u.GetAncestor.restype = ctypes.c_void_p
+            h = u.GetAncestor(self.winfo_id(), 2) or self.winfo_id()
+            u.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p] + [ctypes.c_int] * 4 + [ctypes.c_uint]
+            u.SetWindowPos(ctypes.c_void_p(h), None, 0, 0, int(self.W), int(self.H),
+                           0x0002 | 0x0004 | 0x0010 | 0x0020)
+        except Exception:
+            pass
 
     def _strip_chrome(self, force=False):
         """把窗口的系统标题栏/边框去掉，但保持普通应用窗口（任务栏里一直可见）"""
@@ -1154,7 +1292,7 @@ class BusinessVoice(tk.Tk):
             u.SetWindowLongPtrW.restype = ctypes.c_ssize_t
             u.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
             st = u.GetWindowLongPtrW(ctypes.c_void_p(root), GWL_STYLE)
-            st &= ~(0x00C00000 | 0x00040000 | 0x00080000 | 0x00020000 | 0x00010000)  # 去标题栏/边框/系统菜单/最大最小按钮
+            st &= ~(0x00C00000 | 0x00040000 | 0x00080000)  # 去标题栏/边框/系统菜单；保留最小化/最大化位（任务栏点击靠它）
             u.SetWindowLongPtrW(ctypes.c_void_p(root), GWL_STYLE, st)
             ex = u.GetWindowLongPtrW(ctypes.c_void_p(root), GWL_EXSTYLE)
             ex = (ex | 0x00040000) & ~0x00000080
@@ -1164,11 +1302,15 @@ class BusinessVoice(tk.Tk):
             u.SetWindowPos(ctypes.c_void_p(root), None, 0, 0, 0, 0, 0x0037)
             try:
                 # 去掉标题栏后 client 区域会变大 → 重新按 W×H 设一遍尺寸（保证左右边缘可拖）
-                self.geometry(f'{self.W}x{self.H}+{self.winfo_x()}+{self.winfo_y()}')
+                self._geom(f'{self.W}x{self.H}+{self.winfo_x()}+{self.winfo_y()}')
                 self.update_idletasks()
             except Exception:
                 pass
             self._chrome_done = True
+            try:
+                self.after(0, self._win_trim)
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -1382,18 +1524,9 @@ class BusinessVoice(tk.Tk):
 
     def _minimize(self):
         try:
-            p = getattr(self, '_tb_proxy', None)
-            if p is not None and p.winfo_exists():
-                p.iconify()          # 把任务栏里的代理按钮最小化；<Unmap> 钩子会藏主窗口
-                return
-            self._was_min = True
-            self._minimizing = True
-            self.overrideredirect(False)
-            self.update_idletasks()
-            self.iconify()
-            self.after(600, lambda: setattr(self, '_minimizing', False))
+            self.iconify()          # 普通窗口：原生最小化到任务栏（任务栏再点一下还原）
         except Exception:
-            self._minimizing = False
+            pass
 
     # ---------- 任务栏常驻代理（无边框主窗口自己在任务栏不显示 → 用一个小代理窗口挂任务栏按钮） ----------
     def _make_tb_proxy(self):
@@ -1445,27 +1578,29 @@ class BusinessVoice(tk.Tk):
     def _proxy_unmap(self, e=None):
         """任务栏按钮被点成最小化 → 藏主窗口"""
         try:
-            if getattr(self, '_tb_syncing', False):
-                return
             if str(self._tb_proxy.state()) == 'iconic':
-                self._tb_syncing = True
-                self.withdraw()
-                self.after(250, lambda: setattr(self, '_tb_syncing', False))
+                if str(self.state()) != 'withdrawn':
+                    self.withdraw()
         except Exception:
             pass
 
     def _proxy_map(self, e=None):
-        """任务栏按钮被点还原 → 还原主窗口"""
+        """任务栏按钮被点还原 → 还原主窗口（不设防抖：连点几下也要每次都响应）"""
         try:
-            if getattr(self, '_tb_syncing', False):
+            if str(self._tb_proxy.state()) == 'iconic':
                 return
-            if str(self.state()) == 'withdrawn':
-                self._tb_syncing = True
+            if str(self.state()) in ('withdrawn', 'iconic'):
                 self.deiconify()
                 self.overrideredirect(True)
-                self.geometry(f'{self.W}x{self.H}+{self.winfo_x()}+{self.winfo_y()}')
-                self._rebuild_ui()
-                self.after(250, lambda: setattr(self, '_tb_syncing', False))
+                self._geom(f'{self.W}x{self.H}+{self.winfo_x()}+{self.winfo_y()}')
+                self.update_idletasks()
+                self.lift()
+                self.attributes('-topmost', True)
+                self.after(120, lambda: self.attributes('-topmost', False))
+                try:
+                    self.focus_force()
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -1481,8 +1616,7 @@ class BusinessVoice(tk.Tk):
 
     def _after_restore(self):
         try:
-            self.overrideredirect(True)
-            self.geometry(f'{self.W}x{self.H}+{self.winfo_x()}+{self.winfo_y()}')
+            self._geom(f'{self.W}x{self.H}+{self.winfo_x()}+{self.winfo_y()}')
             self.attributes('-topmost', True)
             self.after(150, lambda: self.attributes('-topmost', False))
             self._rebuild_ui()
@@ -1490,10 +1624,14 @@ class BusinessVoice(tk.Tk):
             pass
 
     def _drag_start(self, e):
-        self._dx, self._dy = e.x, e.y
+        self._dx = e.x_root - self.winfo_x()
+        self._dy = e.y_root - self.winfo_y()
 
     def _drag_move(self, e):
-        self.geometry(f'+{self.winfo_x() + e.x - self._dx}+{self.winfo_y() + e.y - self._dy}')
+        try:
+            self._geom(f'+{int(e.x_root - self._dx)}+{int(e.y_root - self._dy)}')
+        except Exception:
+            pass
 
     # ---------- 顶部控制行（66px） ----------
     def _load_devices(self):
@@ -1617,55 +1755,43 @@ class BusinessVoice(tk.Tk):
                 return n
         return "中文"
 
-    def _show_langs(self, e=None):
-        if getattr(self, '_pop', None) is not None:
-            self._close_popup()
-            return
-        self._close_popup()
-        opts = LANG_OPTIONS
-        pop = tk.Toplevel(self)
-        pop.overrideredirect(True)
-        w, h = 168, 30 * len(opts) + 12
+    def _pick_lang(self, code, name):
+        self.language = code
         try:
-            x, y = int(e.x_root), int(e.y_root) + 6
+            self.c.itemconfig(self.ids['langbtn'], text='语言：%s ▾' % name)
         except Exception:
-            x = self.winfo_rootx() + self.sidew + 280
-            y = self.winfo_rooty() + 100
-        x = min(max(10, x), max(10, self.winfo_screenwidth() - w - 10))
-        y = min(max(10, y), max(10, self.winfo_screenheight() - h - 10))
-        pop.geometry(f'{w}x{h}+{x}+{y}')
-        cv = tk.Canvas(pop, width=w, height=h, bg='#FFFFFF', bd=0,
-                       highlightthickness=1, highlightbackground=LINE)
-        cv.pack()
-        cv.create_rectangle(1, 1, w - 1, h - 1, fill='#FFFFFF', outline='')
+            pass
+        try:
+            self.settings["language"] = code
+            save_settings(self.settings)
+        except Exception:
+            pass
+        self._status('识别语言：' + name + ('（自动判断）' if code == 'auto' else ''))
+        threading.Thread(target=set_language_code, args=(code,), daemon=True).start()
 
-        def pick(code, name):
-            self.language = code
-            try:
-                self.c.itemconfig(self.ids['langbtn'], text='语言：%s ▾' % name)
-            except Exception:
-                pass
-            try:
-                self.settings["language"] = code
-                save_settings(self.settings)
-            except Exception:
-                pass
+    def _show_langs(self, e=None):
+        """语言下拉：用系统菜单（Tk Menu）——点外面自然收起、点选项即选，不会卡住/乱飘"""
+        try:
             self._close_popup()
-            self._status('识别语言：' + name + ('（自动判断）' if code == 'auto' else ''))
-            threading.Thread(target=set_language_code, args=(code,), daemon=True).start()
-
-        for i, (code, name) in enumerate(opts):
-            yy = 19 + i * 30
-            txt = ('● ' if code == getattr(self, "language", "zh") else '    ') + name
-            t = cv.create_text(14, yy, anchor='w', text=txt, fill='#35435A',
-                               font=(*FONT, 10), tags=f'pl{i}')
-            cv.tag_bind(f'pl{i}', '<Enter>', lambda ev, t=t, c=cv: c.itemconfig(t, fill=BRAND))
-            cv.tag_bind(f'pl{i}', '<Leave>', lambda ev, t=t, c=cv: c.itemconfig(t, fill='#35435A'))
-            cv.tag_bind(f'pl{i}', '<Button-1>', lambda ev, cd=code, nm=name: pick(cd, nm))
-        pop.bind('<Escape>', lambda ev: self._close_popup())
-        pop.bind('<FocusOut>', lambda ev: self._close_popup())
-        pop.focus_force()
-        self._pop = pop
+            m = tk.Menu(self, tearoff=0)
+            for code, name in LANG_OPTIONS:
+                m.add_command(label=('● ' if code == getattr(self, "language", "zh") else '　　') + name,
+                              command=lambda cd=code, nm=name: self._pick_lang(cd, nm))
+            try:
+                tx = int(e.x_root)
+                ty = int(e.y_root) + 6
+            except Exception:
+                tx = self.winfo_rootx() + self.sidew + 280
+                ty = self.winfo_rooty() + 100
+            try:
+                m.tk_popup(tx, ty)
+            finally:
+                try:
+                    m.grab_release()
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     def _show_devices(self):
         if getattr(self, '_pop', None) is not None:   # 已经开着 → 再点箭头就收起
@@ -1731,9 +1857,9 @@ class BusinessVoice(tk.Tk):
             self._rrect(x1 + 1, y1 + i + 2, x2 + 1, y2 + i + 2, 10, fill='', outline=col)
         self._rrect(x1, y1, x2, y2, 10, fill='#FFFFFF', outline=LINE)
         c.create_line(x1 + 10, y1 + 1, x2 - 10, y1 + 1, fill='#FFFFFF')
-        # 左侧竖条：跟面板左边框的直线段完全重位（同起点/终点，平头，不外溢）
-        self.ids['spine'] = c.create_line(x1, y1 + 10, x1, y2 - 10, fill=BRAND,
-                                          width=2.5, capstyle='butt')
+        # 左侧竖条：以前是蓝色强调线（老板嫌“左边比右边多一条边”）→ 改成跟边框同色同宽，看不出多一条
+        self.ids['spine'] = c.create_line(x1, y1 + 10, x1, y2 - 10, fill=LINE,
+                                          width=1.0, capstyle='butt')
 
         # 面板头 36px（右侧只留状态：● 已出字 · 就绪 / ● 录音中 · mm:ss）
         c.create_rectangle(x1 + 1, y1 + 1, x2 - 1, y1 + 36, fill='#FDFEFF', outline='')
@@ -2210,7 +2336,7 @@ class BusinessVoice(tk.Tk):
         c.itemconfig(self.ids['sys'], text='RECORDING' if rec else 'READY',
                      fill='#A34A43' if rec else INK2)
         c.itemconfig(self.ids['sysdot'], fill=accent)
-        c.itemconfig(self.ids['spine'], fill=accent)
+        # spine 不再随状态变蓝（跟边框同色，老板嫌左边多一条边）
         c.itemconfig(self.ids['bar'], fill=accent)
         c.itemconfig(self.ids['head'], text='实时转写' if rec else '转写结果')
         c.itemconfig(self.ids['hud'], text='● 录音中 · 00:00' if rec else '● 已出字 · 就绪',
@@ -2391,7 +2517,13 @@ class BusinessVoice(tk.Tk):
         except Exception:
             pass
         try:
-            text = transcribe(audio, sr)
+            # 静音门：没说话（rms 极小）就别送去识别——模型会对静音「幻听」出字（实测旧模型吐「我。」）
+            if rms < 0.01:
+                self.ui_q.put(("error", "没听清（像是静音，rms=%.4f）" % rms))
+                return
+            text = transcribe_final(audio, sr)      # 定稿通道：FireRed + 标点恢复
+            if text is None:
+                text = transcribe(audio, sr)        # 回退：SenseVoice
             secs = time.time() - t0
             if not text or not _PUNCT_RE.sub("", text):
                 self.ui_q.put(("error", "没听清（只有标点或声音太小，rms=%.4f）" % rms))
