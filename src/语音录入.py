@@ -2521,9 +2521,7 @@ class BusinessVoice(tk.Tk):
             if rms < 0.01:
                 self.ui_q.put(("error", "没听清（像是静音，rms=%.4f）" % rms))
                 return
-            text = transcribe_final(audio, sr)      # 定稿通道：FireRed + 标点恢复
-            if text is None:
-                text = transcribe(audio, sr)        # 回退：SenseVoice
+            text = transcribe(audio, sr)            # 定稿=与预览同一模型 SenseVoice（错法一致，词库全覆盖）
             secs = time.time() - t0
             if not text or not _PUNCT_RE.sub("", text):
                 self.ui_q.put(("error", "没听清（只有标点或声音太小，rms=%.4f）" % rms))
