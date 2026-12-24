@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.1.4 (2026-12-23)
+
+**Speech recognition**
+- Language selector (zh / en / auto / ja / ko / yue) in the top bar; switching rebuilds the recognizer in the background
+- Final-pass two-stage decode: FireRedASR-large (zh/en) + CT-transformer punctuation restoration (optional model packs); graceful fallback to SenseVoice when absent
+- Silence gate (rms < 0.01 → "no speech") to stop hallucinated words on silent recordings
+- Save-recording switch (`录音\rec_*.wav`) for collecting your own samples
+- Long-recording chunking simplified: merge speech segments up to 20 s only (no automatic paragraph newlines any more)
+
+**Window / UI**
+- Main window is now a regular window with the system title bar removed via Win32 (`WS_EX_APPWINDOW`): clicking the taskbar button truly minimizes/restores (no proxy window)
+- Resizing via Win32 `SetWindowPos` — dragging a top/left edge moves that edge (no longer the opposite side); edge-resize hit zone widened to 9 px
+- Removed the blue accent bar on the left of the transcription panel (symmetric borders)
+- Language dropdown switched to the native Tk menu (closes reliably)
+- Ctrl+Alt+A global screenshot (region select → clipboard + `截图\*.png`)
+- VirtualKeyboard-free drag/move fixes (title bar drag uses absolute screen coordinates)
+
 ## v0.1.3 (2026-12-20)
 
 **Speech recognition**
