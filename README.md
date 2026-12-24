@@ -110,7 +110,8 @@ THIRD-PARTY.md    third-party licences
 
 ## Versions
 
-- v0.1.3 (current)
+- v0.1.4 (current)
+- v0.1.3
 
 See [CHANGELOG.md](CHANGELOG.md) for history.
 
