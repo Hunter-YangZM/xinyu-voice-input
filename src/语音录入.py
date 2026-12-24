@@ -53,7 +53,7 @@ SETTINGS_PATH = os.path.join(BASE_DIR, "设置.json")
 DICT_PATH = os.path.join(BASE_DIR, "词库_纠错.json")
 CONVOS_PATH = os.path.join(BASE_DIR, "对话记录.json")   # 对话记录（发送时落盘）
 DRAFT_PATH = os.path.join(BASE_DIR, "草稿.txt")         # 当前输入框自动保存的草稿（意外中断保护）
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 SR = 16000
 LANG_OPTIONS = [("zh", "中文"), ("en", "English"), ("auto", "自动"), ("ja", "日本語"), ("ko", "한국어"), ("yue", "粤语")]
 _LANG_CODE = "zh"
@@ -90,7 +90,7 @@ NOTIFY_DEFAULT = "完全本地运行 —— 用着顺手？想要新功能 / 有
 
 def _http_json(url, payload=None, timeout=4):
     data = None
-    headers = {"User-Agent": "voiceinput/0.1.3"}
+    headers = {"User-Agent": "voiceinput/0.1.4"}
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
