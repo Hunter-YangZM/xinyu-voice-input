@@ -53,7 +53,7 @@ SETTINGS_PATH = os.path.join(BASE_DIR, "设置.json")
 DICT_PATH = os.path.join(BASE_DIR, "词库_纠错.json")
 CONVOS_PATH = os.path.join(BASE_DIR, "对话记录.json")   # 对话记录（发送时落盘）
 DRAFT_PATH = os.path.join(BASE_DIR, "草稿.txt")         # 当前输入框自动保存的草稿（意外中断保护）
-VERSION = "0.1.4"
+VERSION = "0.1.5"
 SR = 16000
 LANG_OPTIONS = [("zh", "中文"), ("en", "English"), ("auto", "自动"), ("ja", "日本語"), ("ko", "한국어"), ("yue", "粤语")]
 _LANG_CODE = "zh"
@@ -321,6 +321,46 @@ def apply_corrections(text, rules):
         if a and a in text:
             text = text.replace(a, b)
     return text
+
+
+def _squash(s):
+    """去掉标点/空白，返回 (纯文字串, 每个字在原文里的下标)"""
+    out = []
+    idx = []
+    for i, ch in enumerate(s):
+        if ch not in _PUNCT_SET:
+            out.append(ch)
+            idx.append(i)
+    return ''.join(out), idx
+
+
+def _protect_terms(final, preview, rules):
+    """定稿保护：预览（灰字）里已经是词库『正确词』、定稿却被改坏的 → 按预览改回来。
+    （FireRed 定稿的错法可能和 SenseVoice 不同；只要灰字曾给出词库里的正确写法，就保留它）"""
+    try:
+        if not final or not preview or not rules:
+            return final
+        canon = {str(b) for a, b in rules if b and str(b) != str(a)}
+        if not canon:
+            return final
+        P, _ = _squash(preview)
+        F, fidx = _squash(final)
+        if not P or not F or P == F:
+            return final
+        import difflib
+        ops = [op for op in difflib.SequenceMatcher(None, P, F).get_opcodes() if op[0] != 'equal']
+        out = final
+        for tag, i1, i2, j1, j2 in reversed(ops):
+            pblk = P[i1:i2]
+            if not pblk or pblk not in canon:
+                continue
+            if j1 >= j2:
+                continue                      # 定稿在这是“少字”，不在这里补
+            a0, a1 = fidx[j1], fidx[j2 - 1] + 1
+            out = out[:a0] + pblk + out[a1:]
+        return out
+    except Exception:
+        return final
 
 
 # ---------------- 识别 ----------------
@@ -788,6 +828,7 @@ class BusinessVoice(tk.Tk):
         self.ui_q = queue.Queue()
         self.recorder = Recorder()
         self._preview_busy = False
+        self._preview_last = None
         self._rec_t0 = 0.0
         self._copy_job = None
         self._load_devices()
@@ -2442,6 +2483,7 @@ class BusinessVoice(tk.Tk):
         self.state_ = "recording"
         self._rec_t0 = time.time()
         self._preview_busy = False
+        self._preview_last = None
         self._clear_preview()
         self.text.mark_set("preview_start", self.text.index("insert"))
         self.text.mark_gravity("preview_start", "left")
@@ -2487,6 +2529,7 @@ class BusinessVoice(tk.Tk):
             if rng:
                 self.text.delete(rng[0], rng[1])
             disp = apply_corrections(txt, self.rules)
+            self._preview_last = disp
             self.text.insert("preview_start", disp, ("dim",))
             # 预览长到框底要自己往上滚，始终让最新一行可见
             try:
@@ -2521,7 +2564,9 @@ class BusinessVoice(tk.Tk):
             if rms < 0.01:
                 self.ui_q.put(("error", "没听清（像是静音，rms=%.4f）" % rms))
                 return
-            text = transcribe(audio, sr)            # 定稿=与预览同一模型 SenseVoice（错法一致，词库全覆盖）
+            text = transcribe_final(audio, sr)      # 定稿通道：FireRed 大模型 + 标点恢复
+            if text is None:
+                text = transcribe(audio, sr)        # 回退：SenseVoice
             secs = time.time() - t0
             if not text or not _PUNCT_RE.sub("", text):
                 self.ui_q.put(("error", "没听清（只有标点或声音太小，rms=%.4f）" % rms))
@@ -2555,6 +2600,10 @@ class BusinessVoice(tk.Tk):
         except Exception:
             pass
         display = apply_corrections(text, self.rules)
+        try:
+            display = _protect_terms(display, getattr(self, '_preview_last', None), self.rules)
+        except Exception:
+            pass
         try:
             start = self.text.index("preview_start")
         except Exception:
