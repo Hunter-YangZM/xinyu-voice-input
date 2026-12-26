@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.8 (2026-12-26)
+
+**Final pass (black text) reworked**
+- Final pass = FireRedASR-large (zh/en) + ct-transformer punctuation (`models\firered`, `models\punct`) — restored (v0.1.5)
+- Preview-term protection `_protect_terms`: if preview (grey) already shows a dictionary-correct term / Arabic digits and the final pass changed it, the preview form wins (v0.1.5, digits v0.1.6)
+- Per-block language routing: SenseVoice language tags per VAD block — zh/en blocks → FireRed; ja/ko/yue or any block containing kana/hangul → keep SenseVoice text (v0.1.7/v0.1.8)
+- Arabic numerals from the preview survive (`5.6` stays `5.6`, not FireRed's Chinese numerals)
+- Dictionary rule added: `云凌 → 雲翎` (FireRed mis-spelling)
+
 ## v0.1.4 (2026-12-23)
 
 **Speech recognition**
