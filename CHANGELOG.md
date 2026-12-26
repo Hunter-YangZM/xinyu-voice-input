@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.10 (2026-12-26)
+
+- Language → best-model routing: `en / ja / ko` use **Whisper turbo (int8)** (`models\whisper-turbo\`), which outputs proper casing, English punctuation and number formats (`5.6`, `3:30`, `24.04`); `zh` keeps SenseVoice preview + FireRed final + ct-transformer punctuation; `auto` keeps SenseVoice auto-detect block routing
+- Whisper turbo text is final as-is (no FireRed, no ct-transformer pass)
+- English packages default `language: en`; English test set (5 TTS sentences) 5/5 exact with Whisper turbo
+- All four release packages (GPU/CPU × 中文/英文) now ship `models\whisper-turbo\`
+
 ## v0.1.8 (2026-12-26)
 
 **Final pass (black text) reworked**

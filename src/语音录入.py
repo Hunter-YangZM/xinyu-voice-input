@@ -44,6 +44,7 @@ except Exception:
     pass
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+IS_EN_PKG = ("英文" in BASE_DIR)   # 英文版包：en 块不喂 FireRed（它会把英语全大写/数字变单词/用中文标点）
 MODEL_DIR = os.path.join(BASE_DIR, "models")
 MODEL_INT8 = os.path.join(MODEL_DIR, "model.int8.onnx")
 MODEL_FP32 = os.path.join(MODEL_DIR, "model.onnx")
@@ -53,7 +54,7 @@ SETTINGS_PATH = os.path.join(BASE_DIR, "设置.json")
 DICT_PATH = os.path.join(BASE_DIR, "词库_纠错.json")
 CONVOS_PATH = os.path.join(BASE_DIR, "对话记录.json")   # 对话记录（发送时落盘）
 DRAFT_PATH = os.path.join(BASE_DIR, "草稿.txt")         # 当前输入框自动保存的草稿（意外中断保护）
-VERSION = "0.1.8"
+VERSION = "0.1.10"
 SR = 16000
 LANG_OPTIONS = [("zh", "中文"), ("en", "English"), ("auto", "自动"), ("ja", "日本語"), ("ko", "한국어"), ("yue", "粤语")]
 _LANG_CODE = "zh"
@@ -380,6 +381,38 @@ _rec_fr_lock = threading.Lock()
 _punct = None
 _punct_lock = threading.Lock()
 
+# ---------- 英文 / 日文 / 韩文：Whisper turbo（多语种；自带大小写、标点、数字写法）------------
+# models\whisper-turbo\{encoder.int8.onnx, decoder.int8.onnx, tokens.txt}；没文件/失败 → 退回 SenseVoice
+WHISPER_DIR = os.path.join(MODEL_DIR, "whisper-turbo")
+WHISPER_LANGS = ("en", "ja", "ko")
+_rec_wh = None
+_rec_wh_key = ""
+_rec_wh_lock = threading.Lock()
+
+
+def _get_whisper(lang):
+    """Whisper turbo 识别器（按语种建、懒加载）→ 对象 或 None（没模型文件/加载失败）"""
+    global _rec_wh, _rec_wh_key
+    enc = os.path.join(WHISPER_DIR, "encoder.int8.onnx")
+    dec = os.path.join(WHISPER_DIR, "decoder.int8.onnx")
+    tok = os.path.join(WHISPER_DIR, "tokens.txt")
+    if not (os.path.isfile(enc) and os.path.isfile(dec) and os.path.isfile(tok)):
+        return None
+    try:
+        import sherpa_onnx
+        with _rec_wh_lock:
+            if _rec_wh is None or _rec_wh_key != lang:
+                kw = dict(encoder=enc, decoder=dec, tokens=tok, num_threads=4,
+                          language=lang, task="transcribe")
+                try:
+                    _rec_wh = sherpa_onnx.OfflineRecognizer.from_whisper(provider=_cuda_provider(), **kw)
+                except Exception:
+                    _rec_wh = sherpa_onnx.OfflineRecognizer.from_whisper(provider="cpu", **kw)
+                _rec_wh_key = lang
+            return _rec_wh
+    except Exception:
+        return None
+
 
 def _cuda_provider():
     """显卡 provider 串：带 arena_extend_strategy=kSameAsRequested 配置（默认翻倍扩→跳 1G 级）；
@@ -411,7 +444,7 @@ def get_recognizer():
 
 def set_language_code(code, rebuild=True):
     """换识别语言（zh / en / auto / ja / ko / yue）；rebuild=True 时销毁并重建识别器让新语言生效"""
-    global _LANG_CODE, _rec
+    global _LANG_CODE, _rec, _rec_wh, _rec_wh_key
     if not any(code == c for c, _ in LANG_OPTIONS):
         code = "zh"
     if code == _LANG_CODE:
@@ -420,6 +453,8 @@ def set_language_code(code, rebuild=True):
     if rebuild:
         with _decode_lock:
             _rec = None
+            _rec_wh = None
+            _rec_wh_key = ""
             try:
                 import gc
                 gc.collect()
@@ -427,7 +462,10 @@ def set_language_code(code, rebuild=True):
             except Exception:
                 pass
             try:
-                get_recognizer()
+                if _LANG_CODE in WHISPER_LANGS:
+                    _get_whisper(_LANG_CODE)
+                else:
+                    get_recognizer()
             except Exception:
                 pass
 
@@ -535,22 +573,26 @@ def _transcribe_sv(audio, sr):
     块列表 = [(start, end, 文本, 语种码, para)]；语种码来自模型自带的 lang 标签（如 '<|zh|>' → 'zh'）。
     调用方按块语种决定定稿走哪条路（中/英块 → FireRed；其它语种块 → 保留 SenseVoice 文本）。"""
     with _decode_lock:
-        rec = get_recognizer()
+        wh = _get_whisper(_LANG_CODE) if _LANG_CODE in WHISPER_LANGS else None
+        rec = get_recognizer() if wh is None else None
         blocks = []
         for s, e, para in _audio_blocks(audio, sr):
             if e <= s:
                 continue
             seg = audio[s:e]
-            stream = rec.create_stream()
+            stream = (wh or rec).create_stream()
             stream.accept_waveform(sr, np.asarray(seg, dtype=np.float32))
-            rec.decode_stream(stream)
+            (wh or rec).decode_stream(stream)
             t = stream.result.text.strip()
             if not t:
                 continue
-            try:
-                lg = str(getattr(stream.result, "lang", "") or "").strip("<|> ").lower()
-            except Exception:
-                lg = ""
+            if wh is not None:
+                lg = _LANG_CODE
+            else:
+                try:
+                    lg = str(getattr(stream.result, "lang", "") or "").strip("<|> ").lower()
+                except Exception:
+                    lg = ""
             blocks.append((s, e, t, lg, para))
         # 拼接：接着后面写（不自动换行）；英文块粘一起就补空格；中文不加
         out = ''
@@ -701,7 +743,10 @@ def _final_mixed(audio, sr, blocks):
     try:
         if not blocks:
             return None
-        feed = [1 for _, _, t, lg, _ in blocks if lg in ("zh", "en") and t and not _has_foreign_script(t)]
+        if _LANG_CODE in WHISPER_LANGS:
+            return None      # Whisper turbo 文本就是定稿（自带大小写/标点/数字），不再过 FireRed
+        feed_langs = ("zh",) if IS_EN_PKG else ("zh", "en")
+        feed = [1 for _, _, t, lg, _ in blocks if lg in feed_langs and t and not _has_foreign_script(t)]
         if not feed:
             return None
         fr = _get_fr()
@@ -710,7 +755,7 @@ def _final_mixed(audio, sr, blocks):
         parts = []
         with _decode_lock:
             for s, e, t, lg, _ in blocks:
-                if lg in ("zh", "en") and not _has_foreign_script(t):
+                if lg in feed_langs and not _has_foreign_script(t):
                     ft = _decode_fr(fr, audio[s:e], sr)
                     parts.append(ft or t)
                 else:
