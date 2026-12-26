@@ -53,7 +53,7 @@ SETTINGS_PATH = os.path.join(BASE_DIR, "设置.json")
 DICT_PATH = os.path.join(BASE_DIR, "词库_纠错.json")
 CONVOS_PATH = os.path.join(BASE_DIR, "对话记录.json")   # 对话记录（发送时落盘）
 DRAFT_PATH = os.path.join(BASE_DIR, "草稿.txt")         # 当前输入框自动保存的草稿（意外中断保护）
-VERSION = "0.1.5"
+VERSION = "0.1.8"
 SR = 16000
 LANG_OPTIONS = [("zh", "中文"), ("en", "English"), ("auto", "自动"), ("ja", "日本語"), ("ko", "한국어"), ("yue", "粤语")]
 _LANG_CODE = "zh"
@@ -324,25 +324,27 @@ def apply_corrections(text, rules):
 
 
 def _squash(s):
-    """去掉标点/空白，返回 (纯文字串, 每个字在原文里的下标)"""
+    """去掉标点/空白，返回 (纯文字串, 每个字在原文里的下标)。数字里的小数点（5.6）要留着"""
     out = []
     idx = []
+    n = len(s)
     for i, ch in enumerate(s):
         if ch not in _PUNCT_SET:
             out.append(ch)
+            idx.append(i)
+        elif ch in ".．" and 0 < i < n - 1 and s[i - 1].isdigit() and s[i + 1].isdigit():
+            out.append('.')
             idx.append(i)
     return ''.join(out), idx
 
 
 def _protect_terms(final, preview, rules):
-    """定稿保护：预览（灰字）里已经是词库『正确词』、定稿却被改坏的 → 按预览改回来。
-    （FireRed 定稿的错法可能和 SenseVoice 不同；只要灰字曾给出词库里的正确写法，就保留它）"""
+    """定稿保护：预览（灰字）里已经是词库『正确词』/阿拉伯数字，定稿却被改坏的 → 按预览改回来。
+    （FireRed 定稿的错法可能和 SenseVoice 不同；只要灰字曾给出词库里的正确写法、或数字写法，就保留它）"""
     try:
         if not final or not preview or not rules:
             return final
         canon = {str(b) for a, b in rules if b and str(b) != str(a)}
-        if not canon:
-            return final
         P, _ = _squash(preview)
         F, fidx = _squash(final)
         if not P or not F or P == F:
@@ -352,7 +354,7 @@ def _protect_terms(final, preview, rules):
         out = final
         for tag, i1, i2, j1, j2 in reversed(ops):
             pblk = P[i1:i2]
-            if not pblk or pblk not in canon:
+            if not pblk or (pblk not in canon and not any(ch.isdigit() for ch in pblk)):
                 continue
             if j1 >= j2:
                 continue                      # 定稿在这是“少字”，不在这里补
@@ -511,36 +513,58 @@ def _split_audio(audio, sr, max_sec=CHUNK_SEC):
     return segs
 
 
-def transcribe(audio, sr):
+def _audio_blocks(audio, sr):
+    """切成喂模型的块 → [(start, end, para)]：长音频用 VAD 分段（没有 VAD 就按时长切）"""
+    n = len(audio)
+    m = int(CHUNK_SEC * sr)
+    if n > m and m > 0:
+        rr = _vad_ranges(audio, sr)
+        if rr is not None:
+            return [(int(s), int(e), p) for s, e, p in rr]
+        out = []
+        pos = 0
+        for seg in _split_audio(audio, sr):
+            out.append((pos, pos + len(seg), False))
+            pos += len(seg)
+        return out
+    return [(0, n, False)]
+
+
+def _transcribe_sv(audio, sr):
+    """SenseVoice 识别 → (全文, 首块语种码, 块列表)。
+    块列表 = [(start, end, 文本, 语种码, para)]；语种码来自模型自带的 lang 标签（如 '<|zh|>' → 'zh'）。
+    调用方按块语种决定定稿走哪条路（中/英块 → FireRed；其它语种块 → 保留 SenseVoice 文本）。"""
     with _decode_lock:
         rec = get_recognizer()
-        n = len(audio)
-        m = int(CHUNK_SEC * sr)
-        if n > m and m > 0:
-            rr = _vad_ranges(audio, sr)
-            if rr is None:
-                blocks = [(seg, False) for seg in _split_audio(audio, sr)]
-            else:
-                blocks = [(audio[s:e], p) for s, e, p in rr]
-        else:
-            blocks = [(audio, False)]
-        items = []
-        for seg, para in blocks:
-            if len(seg) == 0:
+        blocks = []
+        for s, e, para in _audio_blocks(audio, sr):
+            if e <= s:
                 continue
+            seg = audio[s:e]
             stream = rec.create_stream()
             stream.accept_waveform(sr, np.asarray(seg, dtype=np.float32))
             rec.decode_stream(stream)
             t = stream.result.text.strip()
-            if t:
-                items.append((t, para))
+            if not t:
+                continue
+            try:
+                lg = str(getattr(stream.result, "lang", "") or "").strip("<|> ").lower()
+            except Exception:
+                lg = ""
+            blocks.append((s, e, t, lg, para))
         # 拼接：接着后面写（不自动换行）；英文块粘一起就补空格；中文不加
         out = ''
-        for t, para in items:
+        for _, _, t, _, _ in blocks:
             if out and out[-1].isascii() and out[-1].isalnum() and t[0].isascii() and t[0].isalnum():
                 out += ' '
             out += t
-        return out
+        lang0 = blocks[0][3] if blocks else ''
+        return out, lang0, blocks
+
+
+def transcribe(audio, sr):
+    """兼容旧调用：只要文本"""
+    return _transcribe_sv(audio, sr)[0]
 
 
 def recycle_recognizer():
@@ -579,9 +603,8 @@ def _get_punct():
         return None
 
 
-def transcribe_final(audio, sr):
-    """定稿识别：FireRedASR-large(中英) 解码 → ct-transformer 补标点。
-    模型文件不在 / 出错 → 返回 None（调用方退回 transcribe()）"""
+def _get_fr():
+    """FireRedASR-large(中英) 识别器（懒加载）→ 对象 或 None（没模型文件）"""
     global _rec_fr
     if not _FINAL_ON:
         return None
@@ -601,39 +624,99 @@ def transcribe_final(audio, sr):
                 except Exception:
                     _rec_fr = sherpa_onnx.OfflineRecognizer.from_fire_red_asr(
                         encoder=enc, decoder=dec, tokens=tok, num_threads=4, provider="cpu")
-            fr = _rec_fr
+            return _rec_fr
+    except Exception:
+        return None
+
+
+def _decode_fr(fr, seg, sr):
+    """FireRed 解一段音频 → 文本（失败返回 '')"""
+    try:
+        st = fr.create_stream()
+        st.accept_waveform(sr, np.asarray(seg, dtype=np.float32))
+        fr.decode_stream(st)
+        return st.result.text.strip()
+    except Exception:
+        return ''
+
+
+def _join_parts(parts):
+    out = ''
+    for t in parts:
+        if not t:
+            continue
+        if out and out[-1].isascii() and out[-1].isalnum() and t[0].isascii() and t[0].isalnum():
+            out += ' '
+        out += t
+    return out
+
+
+def _add_punct(out):
+    if not out:
+        return out
+    p = _get_punct()
+    if p is not None:
+        try:
+            out = p.add_punctuation(out)
+        except Exception:
+            pass
+    return out
+
+
+def transcribe_final(audio, sr):
+    """定稿识别（整段走 FireRed）：FireRedASR-large(中英) 解码 → ct-transformer 补标点。
+    模型文件不在 / 出错 → 返回 None"""
+    if not _FINAL_ON:
+        return None
+    try:
+        fr = _get_fr()
+        if fr is None:
+            return None
         with _decode_lock:
-            n = len(audio)
-            m = int(CHUNK_SEC * sr)
-            if n > m and m > 0:
-                rr = _vad_ranges(audio, sr)
-                blocks = ([audio[s:e] for s, e, _ in rr] if rr is not None
-                          else _split_audio(audio, sr))
-            else:
-                blocks = [audio]
             parts = []
-            for seg in blocks:
-                if len(seg) == 0:
-                    continue
-                st = fr.create_stream()
-                st.accept_waveform(sr, np.asarray(seg, dtype=np.float32))
-                fr.decode_stream(st)
-                t = st.result.text.strip()
+            for s, e, _ in _audio_blocks(audio, sr):
+                t = _decode_fr(fr, audio[s:e], sr)
                 if t:
                     parts.append(t)
-            out = ''
-            for t in parts:
-                if out and out[-1].isascii() and out[-1].isalnum() and t[0].isascii() and t[0].isalnum():
-                    out += ' '
-                out += t
-        if out:
-            p = _get_punct()
-            if p is not None:
-                try:
-                    out = p.add_punctuation(out)
-                except Exception:
-                    pass
-        return out
+            out = _join_parts(parts)
+        return _add_punct(out)
+    except Exception:
+        return None
+
+
+_FOREIGN_SCRIPT_RE = re.compile(r"[\u3040-\u30ff\uac00-\ud7af]")   # 假名 / 谚文
+
+
+def _has_foreign_script(t):
+    """块文本里出现假名/谚文 → 这块是混语（FireRed 只认中英，不能喂给它）"""
+    return bool(_FOREIGN_SCRIPT_RE.search(t or ""))
+
+
+def _final_mixed(audio, sr, blocks):
+    """按块分流定稿：
+      · 语种标签 zh / en 且块文本里没有假名/谚文 → FireRed 大模型（+整段 ct-transformer 标点）
+      · 其它（ja / ko / yue…，或含假名/谚文的混语块）→ 保留 SenseVoice 的块文本，不让 FireRed 硬转
+      · 一块能喂 FireRed 的都没有 / FireRed 不可用 → 返回 None（调用方直接用 SenseVoice 全文）
+    blocks 来自 _transcribe_sv：[(start, end, 文本, 语种码, para)]"""
+    try:
+        if not blocks:
+            return None
+        feed = [1 for _, _, t, lg, _ in blocks if lg in ("zh", "en") and t and not _has_foreign_script(t)]
+        if not feed:
+            return None
+        fr = _get_fr()
+        if fr is None:
+            return None
+        parts = []
+        with _decode_lock:
+            for s, e, t, lg, _ in blocks:
+                if lg in ("zh", "en") and not _has_foreign_script(t):
+                    ft = _decode_fr(fr, audio[s:e], sr)
+                    parts.append(ft or t)
+                else:
+                    parts.append(t)
+        out = _join_parts(parts)
+        return _add_punct(out)
     except Exception:
         return None
 
@@ -2564,9 +2647,12 @@ class BusinessVoice(tk.Tk):
             if rms < 0.01:
                 self.ui_q.put(("error", "没听清（像是静音，rms=%.4f）" % rms))
                 return
-            text = transcribe_final(audio, sr)      # 定稿通道：FireRed 大模型 + 标点恢复
+            # 先跑 SenseVoice（和灰字预览同一个模型）：全文 + 分块 + 每块语种标签
+            sv_text, _lang0, blocks = _transcribe_sv(audio, sr)
+            # 定稿：逐块按语种分流——zh/en 块走 FireRed 大模型+标点；其它语种块保留 SenseVoice 文本
+            text = _final_mixed(audio, sr, blocks)
             if text is None:
-                text = transcribe(audio, sr)        # 回退：SenseVoice
+                text = sv_text
             secs = time.time() - t0
             if not text or not _PUNCT_RE.sub("", text):
                 self.ui_q.put(("error", "没听清（只有标点或声音太小，rms=%.4f）" % rms))
