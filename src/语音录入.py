@@ -404,10 +404,9 @@ def _get_whisper(lang):
             if _rec_wh is None or _rec_wh_key != lang:
                 kw = dict(encoder=enc, decoder=dec, tokens=tok, num_threads=4,
                           language=lang, task="transcribe")
-                try:
-                    _rec_wh = sherpa_onnx.OfflineRecognizer.from_whisper(provider=_cuda_provider(), **kw)
-                except Exception:
-                    _rec_wh = sherpa_onnx.OfflineRecognizer.from_whisper(provider="cpu", **kw)
+                # 固定 CPU：Whisper int8 在 CUDA 上实测偶发把 "5.6" 解成乱码（WUIANLIU），
+                # CPU 输出稳定正确且只要 ~1.5s（比 FireRed 还快），不值得赌 CUDA 的 int8 抖动
+                _rec_wh = sherpa_onnx.OfflineRecognizer.from_whisper(provider="cpu", **kw)
                 _rec_wh_key = lang
             return _rec_wh
     except Exception:
