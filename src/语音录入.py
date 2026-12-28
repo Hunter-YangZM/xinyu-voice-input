@@ -54,7 +54,8 @@ SETTINGS_PATH = os.path.join(BASE_DIR, "设置.json")
 DICT_PATH = os.path.join(BASE_DIR, "词库_纠错.json")
 CONVOS_PATH = os.path.join(BASE_DIR, "对话记录.json")   # 对话记录（发送时落盘）
 DRAFT_PATH = os.path.join(BASE_DIR, "草稿.txt")         # 当前输入框自动保存的草稿（意外中断保护）
-VERSION = "0.1.12"
+AUTO_DICT_PATH = os.path.join(BASE_DIR, "词库_自动记住.json")   # 「改一次就记住」的流水（时间/改前/改后）
+VERSION = "0.1.13"
 SR = 16000
 LANG_OPTIONS = [("zh", "中文"), ("en", "English"), ("auto", "自动"), ("ja", "日本語"), ("ko", "한국어"), ("yue", "粤语")]
 _LANG_CODE = "zh"
@@ -273,6 +274,28 @@ def load_rules():
         return out
     except Exception:
         return [list(x) for x in SEED_RULES]
+
+
+def load_auto_dict():
+    """「改一次就记住」的流水：返回 [{时间, 错, 对, 改了几处}, ...]"""
+    try:
+        with open(AUTO_DICT_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        return d.get("记录", []) if isinstance(d, dict) else []
+    except Exception:
+        return []
+
+
+def append_auto_dict(a, b, n=0):
+    try:
+        log = load_auto_dict()
+        log.append({"时间": time.strftime("%Y-%m-%d %H:%M:%S"), "错": a, "对": b, "改": int(n)})
+        if len(log) > 500:
+            log = log[-500:]
+        with open(AUTO_DICT_PATH, "w", encoding="utf-8") as f:
+            json.dump({"记录": log}, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
 
 
 def save_rules(rules):
@@ -1021,6 +1044,7 @@ class BusinessVoice(tk.Tk):
         self.state_ = "idle"     # idle | recording | working
         self.auto_copy = bool(self.settings.get("auto_copy", True))
         self.save_audio = bool(self.settings.get("save_audio", False))
+        self.remember_fix = bool(self.settings.get("remember_fix", False))   # 改一次就记住（默认关＝原「选改入库」不变）
         self.device_idx = 0
         self.popup = []
         self.wave = []
@@ -2947,6 +2971,9 @@ class BusinessVoice(tk.Tk):
             if not B or A == B or '\n' in A or '\n' in B or len(B) > 60:
                 return
             cnt = self._count_word(new, A)
+            if self._remember_can(A, B):
+                self._remember_rule(A, B, cnt)    # 改一次就记住：直接记 + 全篇改
+                return
             self._show_fix_prompt(A, B, cnt)      # cnt=0 → 问「要不要记入词库」
         except Exception:
             pass
@@ -3018,12 +3045,55 @@ class BusinessVoice(tk.Tk):
         self._add_dict_rule(a, b)
         self._status(f'已记入词库：「{self._short(a, 8)}」→「{self._short(b, 8)}」', BRAND)
 
-    def _apply_fix_all(self):
-        a = getattr(self, '_fix_a', '')
-        b = getattr(self, '_fix_b', '')
-        self._close_fix_prompt()
-        if not a or not b:
-            return
+    # ---------- 改一次就记住（自动记入词库） ----------
+    _AUTO_STOP = {'的', '了', '是', '我', '你', '他', '她', '它', '这', '那', '就', '也', '都', '很', '在',
+                  '和', '有', '不', '吗', '吧', '呢', '啊', '哦', '嗯', '一个', '这个', '那个', '什么',
+                  '怎么', '时候', '东西', '可以', '没有', '就是', '然后', '因为', '所以', '但是', '如果',
+                  '一样', '一下', '自己', '我们', '你们', '他们', '之前', '以后', '现在', '里面'}
+
+    def _remember_can(self, a, b):
+        """能不能自动记：(a→b) 像一次「听错词→改对」而不是普通编辑"""
+        try:
+            if not getattr(self, 'remember_fix', False):
+                return False
+            if not a or not b or a == b:
+                return False
+            if '\n' in a or '\n' in b or len(a) > 40 or len(b) > 60:
+                return False
+            # 单字不自动记（风险大：闸→难 这种要人工确认）
+            if not self._is_word(a):
+                return False
+            if a in self._AUTO_STOP or b in self._AUTO_STOP:
+                return False
+            if any(ch in '。，、！？!?,.;；:：…—~-·"\'“”‘’()（）' for ch in a):
+                return False
+            if [a, b] in self.rules:
+                return False
+            # 一天最多 20 条（防失控）
+            today = time.strftime('%Y-%m-%d')
+            log = load_auto_dict()
+            n_today = sum(1 for x in log if str(x.get('时间', ''))[:10] == today)
+            if n_today >= 20:
+                return False
+            return True
+        except Exception:
+            return False
+
+    def _remember_rule(self, a, b, cnt=0):
+        """改一次就记住：记入词库 + 正文里其它同样的也一起改 + 留一条流水"""
+        try:
+            self._add_dict_rule(a, b)
+            n = self._replace_all_text(a, b)
+            append_auto_dict(a, b, n)
+            self._status(f'已记住：「{self._short(a,8)}」→「{self._short(b,8)}」' +
+                         (f'（全篇改了 {n} 处）' if n else ''), BRAND)
+            self._update_stats()
+            self._sync_prev_text()
+        except Exception:
+            pass
+
+    def _replace_all_text(self, a, b):
+        """把正文里所有 a 改成 b（英文整词匹配），返回改了处数"""
         try:
             self.text.edit_separator()
             cnt = 0
@@ -3034,7 +3104,6 @@ class BusinessVoice(tk.Tk):
                 if not pos:
                     break
                 if _is_en:
-                    # 英文整词：前后不能紧挨英文字母（Tk 的搜索不认 \m..\M，这里自己判）
                     pv = self.text.get(f'{pos}-1c', pos) if self.text.compare(pos, '>', '1.0') else ''
                     nx = self.text.index(f'{pos}+{len(a)}c')
                     nv = self.text.get(nx, f'{nx}+1c') if self.text.compare(nx, '<', 'end-1c') else ''
@@ -3047,6 +3116,18 @@ class BusinessVoice(tk.Tk):
                 idx = f'{pos}+{len(b)}c'
                 cnt += 1
             self.text.edit_separator()
+            return cnt
+        except Exception:
+            return 0
+
+    def _apply_fix_all(self):
+        a = getattr(self, '_fix_a', '')
+        b = getattr(self, '_fix_b', '')
+        self._close_fix_prompt()
+        if not a or not b:
+            return
+        try:
+            cnt = self._replace_all_text(a, b)
             if cnt:
                 self._status(f'已全改 {cnt} 处「{self._short(a,8)}」→「{self._short(b,8)}」，并记入词库', BRAND)
                 self._add_dict_rule(a, b)
@@ -3441,6 +3522,25 @@ class BusinessVoice(tk.Tk):
             lb.delete(0, 'end')
             for a, b in self.rules:
                 lb.insert('end', f'{a}   →   {b}')
+
+        # 「改一次就记住」开关（默认开）
+        _chk_row = tk.Frame(win, bg='#FFFFFF', padx=10, pady=2)
+        _chk_row.pack(fill='x')
+        _chk_var = tk.BooleanVar(value=getattr(self, 'remember_fix', False))
+
+        def _toggle_remember():
+            self.remember_fix = bool(_chk_var.get())
+            try:
+                self.settings["remember_fix"] = self.remember_fix
+                save_settings(self.settings)
+            except Exception:
+                pass
+            self._status('改一次就记住：' + ('已开启' if self.remember_fix else '已关闭'))
+        _cb = tk.Checkbutton(_chk_row, text='改一次就记住（选中改字，停手后自动记入词库 + 全篇改）',
+                             variable=_chk_var, command=_toggle_remember,
+                             bg='#FFFFFF', fg=INK, activebackground='#FFFFFF', font=(*FONT, 10),
+                             highlightthickness=0, bd=0)
+        _cb.pack(side='left')
 
         refresh()
         row = tk.Frame(win, bg='#FFFFFF', padx=10, pady=4)
