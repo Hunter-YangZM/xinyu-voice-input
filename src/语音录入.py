@@ -54,7 +54,7 @@ SETTINGS_PATH = os.path.join(BASE_DIR, "设置.json")
 DICT_PATH = os.path.join(BASE_DIR, "词库_纠错.json")
 CONVOS_PATH = os.path.join(BASE_DIR, "对话记录.json")   # 对话记录（发送时落盘）
 DRAFT_PATH = os.path.join(BASE_DIR, "草稿.txt")         # 当前输入框自动保存的草稿（意外中断保护）
-VERSION = "0.1.10"
+VERSION = "0.1.11"
 SR = 16000
 LANG_OPTIONS = [("zh", "中文"), ("en", "English"), ("auto", "自动"), ("ja", "日本語"), ("ko", "한국어"), ("yue", "粤语")]
 _LANG_CODE = "zh"
@@ -753,12 +753,25 @@ def _final_mixed(audio, sr, blocks):
             return None
         parts = []
         with _decode_lock:
-            for s, e, t, lg, _ in blocks:
-                if lg in feed_langs and not _has_foreign_script(t):
-                    ft = _decode_fr(fr, audio[s:e], sr)
-                    parts.append(ft or t)
-                else:
-                    parts.append(t)
+            # 分块并行（同一 FireRed 实例，各 block 独立 stream）：
+            # 实测 158s/7 块：串行 16.1s → 4 线程 10.5s；3 轮输出逐字一致（不改模型/参数/准度）
+            feed_idx = [i for i, (_, _, t, lg, _) in enumerate(blocks)
+                        if lg in feed_langs and not _has_foreign_script(t)]
+            parts = [t for _, _, t, _, _ in blocks]
+            if len(feed_idx) > 1:
+                from concurrent.futures import ThreadPoolExecutor
+                nw = min(4, len(feed_idx))
+
+                def _job(i):
+                    s_, e_, t_, lg_, _ = blocks[i]
+                    return i, (_decode_fr(fr, audio[s_:e_], sr) or t_)
+                with ThreadPoolExecutor(max_workers=nw) as ex:
+                    for i, txt in ex.map(_job, feed_idx):
+                        parts[i] = txt
+            else:
+                for i in feed_idx:
+                    s_, e_, t_, lg_, _ = blocks[i]
+                    parts[i] = _decode_fr(fr, audio[s_:e_], sr) or t_
         out = _join_parts(parts)
         return _add_punct(out)
     except Exception:
