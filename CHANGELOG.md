@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.12 (2026-12-28)
+
+- Punctuation for the black final text is now taken from the SenseVoice preview (difflib character alignment, punctuation marks moved onto the FireRed text); falls back to ct-transformer when alignment coverage < 60%
+- Fixes ct-transformer mis-splits such as 「写进什么水位？校验模块」 → 「写进什么水位校验模块，」
+
 ## v0.1.11 (2026-12-28)
 
 - Final pass speed-up: FireRed per-block decode now runs in parallel (4 threads, same recognizer, one stream per block) — 158 s / 7 blocks: 16.1 s → 10.5 s; output verified byte-identical to the serial version

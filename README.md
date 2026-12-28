@@ -6,10 +6,10 @@ A Windows desktop utility (64-bit) that turns speech into text. Offline, free, n
 Recognition engine: Alibaba DAMO Academy **SenseVoice-Small** (full-precision fp32, ONNX, via sherpa-onnx), running locally — CUDA GPU if you have an NVIDIA card, otherwise it falls back to CPU.
 The app UI is in Chinese (it is a Chinese-language dictation tool).
 
-- Current version: **v0.1.11**
+- Current version: **v0.1.12**
 - Platform: Windows 10/11 64-bit
-- Download: see **Releases** (v0.1.11, GPU Chinese build). Five zips – extract **all of them into the same folder** (they merge into `语音录入_GPU_中文\`), then double-click `语音录入.bat`:
-  `xinyu-voice-input_v0.1.11_gpu-zh_program.zip` (program + Python runtime) · `..._model-sensevoice.zip` · `..._model-firered.zip` · `..._model-punct.zip` · `..._model-whisper-turbo.zip`
+- Download: see **Releases** (v0.1.12, GPU Chinese build). Five zips – extract **all of them into the same folder** (they merge into `语音录入_GPU_中文\`), then double-click `语音录入.bat`:
+  `xinyu-voice-input_v0.1.12_gpu-zh_program.zip` (program + Python runtime) · `..._model-sensevoice.zip` · `..._model-firered.zip` · `..._model-punct.zip` · `..._model-whisper-turbo.zip`
   Self-contained: bundles the Python runtime and the models — nothing to install.
 - Optional final-pass module (source, v0.1.8+): `models\firered\` (FireRedASR-large zh/en) + `models\punct\model.onnx` (ct-transformer punctuation). Grey preview and black final text both pass the dictionary; final text runs per-block language routing (zh/en blocks → FireRed, ja/ko/mixed blocks → SenseVoice), digit protection, and preview-term protection (`_protect_terms`).
 
