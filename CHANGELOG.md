@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.11 (2026-12-28)
+
+- Final pass speed-up: FireRed per-block decode now runs in parallel (4 threads, same recognizer, one stream per block) — 158 s / 7 blocks: 16.1 s → 10.5 s; output verified byte-identical to the serial version
+- No model / parameter / VAD changes (accuracy unchanged)
+
 ## v0.1.10 (2026-12-26)
 
 - Language → best-model routing: `en / ja / ko` use **Whisper turbo (int8)** (`models\whisper-turbo\`), which outputs proper casing, English punctuation and number formats (`5.6`, `3:30`, `24.04`); `zh` keeps SenseVoice preview + FireRed final + ct-transformer punctuation; `auto` keeps SenseVoice auto-detect block routing
