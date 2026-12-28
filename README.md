@@ -6,7 +6,7 @@ A Windows desktop utility (64-bit) that turns speech into text. Offline, free, n
 Recognition engine: Alibaba DAMO Academy **SenseVoice-Small** (full-precision fp32, ONNX, via sherpa-onnx), running locally — CUDA GPU if you have an NVIDIA card, otherwise it falls back to CPU.
 The app UI is in Chinese (it is a Chinese-language dictation tool).
 
-- Current source version: **v0.1.8** (repo HEAD; latest published Release assets are still v0.1.4)
+- Current source version: **v0.1.10** (repo HEAD; latest published Release assets are still v0.1.4)
 - Platform: Windows 10/11 64-bit
 - Download: see **Releases**. Required: `xinyu-voice-input_v0.1.4_gpu-zh_program.zip` (program) + `xinyu-voice-input_v0.1.4_gpu-zh_model.zip` (SenseVoice model, ~867 MB). **Extract both zips into the same folder** (they merge into `语音录入_GPU_中文\`), then double-click `语音录入.bat`. Self-contained: bundles the Python runtime and the model — nothing to install.
 - Optional final-pass module (source, v0.1.8+): `models\firered\` (FireRedASR-large zh/en) + `models\punct\model.onnx` (ct-transformer punctuation). Grey preview and black final text both pass the dictionary; final text runs per-block language routing (zh/en blocks → FireRed, ja/ko/mixed blocks → SenseVoice), digit protection, and preview-term protection (`_protect_terms`).
