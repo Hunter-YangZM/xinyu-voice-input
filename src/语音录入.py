@@ -54,7 +54,7 @@ SETTINGS_PATH = os.path.join(BASE_DIR, "设置.json")
 DICT_PATH = os.path.join(BASE_DIR, "词库_纠错.json")
 CONVOS_PATH = os.path.join(BASE_DIR, "对话记录.json")   # 对话记录（发送时落盘）
 DRAFT_PATH = os.path.join(BASE_DIR, "草稿.txt")         # 当前输入框自动保存的草稿（意外中断保护）
-VERSION = "0.1.11"
+VERSION = "0.1.12"
 SR = 16000
 LANG_OPTIONS = [("zh", "中文"), ("en", "English"), ("auto", "自动"), ("ja", "日本語"), ("ko", "한국어"), ("yue", "粤语")]
 _LANG_CODE = "zh"
@@ -704,6 +704,58 @@ def _add_punct(out):
     return out
 
 
+_PUNCT_CHARS = set("。，、！？!?,.;；:：…—~-·\"'“”‘’()（）")
+
+
+def _strip_punct(s):
+    return "".join(ch for ch in (s or "") if ch not in _PUNCT_CHARS and not ch.isspace())
+
+
+def _punct_from_preview(fr_text, preview):
+    """拿灰字（SenseVoice，自带标点、位置准）的标点搬到黑字（FireRed 无标点）上断句。
+    对不齐（覆盖 <60%）返回 None → 调用方退回 ct-transformer。
+    为什么不用 ct-transformer 单独断句：它会把标点插错位置（「写进什么水位？校验模块」）。"""
+    try:
+        import difflib
+        fr_clean = _strip_punct(fr_text)
+        if not fr_clean:
+            return None
+        sv_chars = []
+        marks = {}
+        for ch in (preview or ""):
+            if ch in _PUNCT_CHARS:
+                marks[len(sv_chars)] = marks.get(len(sv_chars), "") + ch
+            elif ch in "\n\r":
+                marks[len(sv_chars)] = marks.get(len(sv_chars), "") + "\n"
+            elif ch.strip():
+                sv_chars.append(ch)
+        sv_clean = "".join(sv_chars)
+        if not sv_clean or not marks:
+            return None
+        sm = difflib.SequenceMatcher(None, sv_clean, fr_clean)
+        mapping = {}
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "equal":
+                for k in range(i2 - i1):
+                    mapping[j1 + k] = i1 + k
+            elif tag == "replace":
+                for k in range(min(i2 - i1, j2 - j1)):
+                    mapping[j1 + k] = i1 + k
+        if len(mapping) < len(fr_clean) * 0.6:
+            return None
+        out = []
+        for j, ch in enumerate(fr_clean):
+            si = mapping.get(j)
+            if si is not None and si in marks:
+                out.append(marks[si])
+            out.append(ch)
+        if len(sv_clean) in marks:
+            out.append(marks[len(sv_clean)])
+        return "".join(out)
+    except Exception:
+        return None
+
+
 def transcribe_final(audio, sr):
     """定稿识别（整段走 FireRed）：FireRedASR-large(中英) 解码 → ct-transformer 补标点。
     模型文件不在 / 出错 → 返回 None"""
@@ -773,6 +825,14 @@ def _final_mixed(audio, sr, blocks):
                     s_, e_, t_, lg_, _ = blocks[i]
                     parts[i] = _decode_fr(fr, audio[s_:e_], sr) or t_
         out = _join_parts(parts)
+        # 标点：优先把灰字（SenseVoice，标点位置准）的标点搬到黑字上；对不齐才退回 ct-transformer
+        try:
+            pv = _join_parts([t for _, _, t, _, _ in blocks])
+            mapped = _punct_from_preview(out, pv)
+            if mapped:
+                return mapped
+        except Exception:
+            pass
         return _add_punct(out)
     except Exception:
         return None
