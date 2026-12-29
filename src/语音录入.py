@@ -56,7 +56,7 @@ DICT_PATH = os.path.join(BASE_DIR, "词库_纠错.json")
 CONVOS_PATH = os.path.join(BASE_DIR, "对话记录.json")   # 对话记录（发送时落盘）
 DRAFT_PATH = os.path.join(BASE_DIR, "草稿.txt")         # 当前输入框自动保存的草稿（意外中断保护）
 AUTO_DICT_PATH = os.path.join(BASE_DIR, "词库_自动记住.json")   # 「改一次就记住」的流水（时间/改前/改后）
-VERSION = "0.1.15"
+VERSION = "0.1.17"
 SR = 16000
 LANG_OPTIONS = [("zh", "中文"), ("en", "English"), ("auto", "自动"), ("ja", "日本語"), ("ko", "한국어"), ("yue", "粤语")]
 _LANG_CODE = "zh"
@@ -917,6 +917,23 @@ LOGW, LOGH = 1220, 620
 SW = 236               # 左侧对话栏宽
 MINW, MINH = 700, 500
 
+# ---- 皮肤（默认原版时尚商务风；skin=charm 用粉彩皮肤=跟图标一样的软陶粉彩风）----
+def _skin_selected():
+    try:
+        v = (os.environ.get("VI_SKIN") or "").strip().lower()
+        if v:
+            return v
+    except Exception:
+        pass
+    try:
+        v = str((load_settings() or {}).get("skin") or "").strip().lower()
+        return v
+    except Exception:
+        return ""
+
+
+SKIN = _skin_selected()
+
 INK      = '#1A2536'
 INK2     = '#5F6B7E'
 INK3     = '#98A3B4'
@@ -929,6 +946,45 @@ SOFTB    = '#EDF2F9'
 ACCENT   = '#C2453B'
 ACCENT_L = '#D0554B'
 WHITE    = '#FFFFFF'
+
+# 粉彩皮肤配色（取自图标：桃橙→蜜桃粉→淡薰衣草紫；米白 + 淡紫）
+SK_BG_TOP = '#FFE6CC'      # 左上暖桃橙
+SK_BG_MID = '#FFD9E4'      # 中间蜜桃粉
+SK_BG_BOT = '#E7DAF8'      # 右下淡薰衣草紫
+SK_CARD   = '#FFFCF9'      # 米白卡片
+SK_LINE   = '#F1E4F3'
+def _sk(orig):
+    """charm 皮肤下把原版硬编码的冷蓝灰色换成粉彩系；原版直接返回原色"""
+    if SKIN != 'charm':
+        return orig
+    return {
+        '#35435A': '#4A3A5E', '#4E7099': '#8B6CC9', '#DCE7F5': '#EFE0FB',
+        '#BFD6F0': '#FFD6E6', '#C7D0DC': '#E3D5F3', '#AFC0D4': '#D9C9EE',
+        '#E6EEF8': '#FFF0F6', '#FDFEFF': '#FFFBF7', '#E8EDF4': '#F3E6FA',
+        '#F7FAFD': '#FFF8FB', '#F7F9FC': '#FDF7FF', '#EDF2F9': '#F6ECFD',
+        '#DCE2EB': '#EADCF6', '#C9D3E0': '#D9CBE8', '#F6F8FA': '#FFF7FA',
+        '#E3E8F0': '#EFE2F2', '#EEF1F6': '#F7ECF7', '#F2F4F8': '#FBF2FA',
+        '#EFF2F6': '#FCF4FB', '#EFF1F5': '#FDF6FC', '#EAEDF2': '#F8EEF9',
+        '#E0EEFF': '#FDE6F3', '#D7E1EE': '#EADCF7', '#E6EAF0': '#F5EAF7',
+        '#98A3B4': '#A794BC', '#B9C2D0': '#C6B5D8', '#5F6B7E': '#6E5E82',
+        '#1A2536': '#3B2E4D', '#C2453B': '#F07E92', '#D0554B': '#FF9AAC',
+        '#1E3A5F': '#9A72D8', '#2A4A75': '#B48CEA', '#E0573E': '#F0708A',
+        '#E8EDF4': '#F3E6FA', '#EDF2F9': '#F6ECFD',
+    }.get(orig.upper(), orig)
+
+
+if SKIN == 'charm':
+    INK      = '#3B2E4D'   # 深李子色（代替墨蓝）
+    INK2     = '#6E5E82'
+    INK3     = '#A794BC'
+    INK4     = '#C6B5D8'
+    LINE     = '#EFE2F2'
+    SOFT     = '#F7ECF7'
+    BRAND    = '#9A72D8'   # 淡薰衣草紫（主色）
+    BRAND_L  = '#B48CEA'
+    SOFTB    = '#F4ECFD'
+    ACCENT   = '#F07E92'   # 珊瑚粉（强调）
+    ACCENT_L = '#FF9AAC'
 
 FONT   = ('Microsoft YaHei',)
 F_MONO = ('Consolas',)
@@ -1397,7 +1453,7 @@ class BusinessVoice(tk.Tk):
         """圆角按钮：极淡阴影线 + 细边 + 白渐变近似 + 文字"""
         edge = BRAND if kind == 'primary' else LINE
         fill = BRAND if kind == 'primary' else '#FCFDFE'
-        fg = '#FFFFFF' if kind == 'primary' else '#35435A'
+        fg = '#FFFFFF' if kind == 'primary' else _sk('#35435A')
         self._rrect(x1 - 1, y1 + 2, x2 + 1, y2 + 3, r + 1, fill='#EEF1F6', outline='')
         self._rrect(x1, y1, x2, y2, r, fill=fill, outline=edge, tags=tag)
         t = self.c.create_text((x1 + x2) / 2, (y1 + y2) / 2 + 1, text=label,
@@ -1416,7 +1472,7 @@ class BusinessVoice(tk.Tk):
     def _flash_btn(self, tag):
         """按键按下反馈：变浅 + 整体下沉 2px 闪一下再恢复"""
         base = getattr(self, '_btn_base', {}).get(tag, '#FCFDFE')
-        lite = '#4E7099' if base == BRAND else '#DCE7F5'
+        lite = _sk('#4E7099') if base == BRAND else _sk('#DCE7F5')
         try:
             for it in self.c.find_withtag(tag):
                 if self.c.type(it) == 'polygon':
@@ -1438,6 +1494,26 @@ class BusinessVoice(tk.Tk):
     # ---------- 纸面背景 ----------
     def _paper(self):
         W_, H_ = self.W, self.H
+        if SKIN == 'charm':
+            # 粉彩皮肤：桃橙 → 蜜桃粉 → 淡薰衣草紫（横向+纵向都带一点，跟图标一样柔）
+            bands = 24
+            top = tuple(int(SK_BG_TOP[i:i + 2], 16) for i in (1, 3, 5))
+            mid = tuple(int(SK_BG_MID[i:i + 2], 16) for i in (1, 3, 5))
+            bot = tuple(int(SK_BG_BOT[i:i + 2], 16) for i in (1, 3, 5))
+            for i in range(bands):
+                y1 = H_ * i / bands
+                y2 = H_ * (i + 1) / bands
+                k = (i + 0.5) / bands
+                if k < 0.5:
+                    a, bq, t = top, mid, k * 2
+                else:
+                    a, bq, t = mid, bot, (k - 0.5) * 2
+                col = '#%02x%02x%02x' % tuple(int(a[j] + (bq[j] - a[j]) * t) for j in range(3))
+                self.c.create_rectangle(0, y1, W_, y2 + 1, fill=col, outline='')
+            # 柔和外圈（用浅色描边代替硬阴影）
+            for i, col in enumerate(['#F6E3EE', '#FAEDF4', '#FDF5F8']):
+                self._rrect(i + 2, i + 3, W_ - i - 2, H_ - i - 1, 14, fill='', outline=col)
+            return
         top, bot = (0xFF, 0xFF, 0xFF), (0xF5, 0xF7, 0xFB)
         # 16 条宽色带近似渐变（canvas.scale 缩放时不会像 1px 细线那样露出横条纹）
         bands = 16
@@ -1718,7 +1794,7 @@ class BusinessVoice(tk.Tk):
     def _titlebar(self):
         c = self.c
         W_ = self.W
-        c.create_rectangle(2, 3, W_ - 3, 45, fill='#FDFEFF', outline='', tags='titlebar')
+        c.create_rectangle(2, 3, W_ - 3, 45, fill=('#FFFCF8' if SKIN == 'charm' else '#FDFEFF'), outline='', tags='titlebar')
         c.create_line(2, 45, W_ - 3, 45, fill=SOFT, tags='titlebar')
         # 折叠键：侧栏图标（白底蓝框 + 实心块）—— 展开时实心在左、收起时实心在右
         self._rrect(14, 13, 40, 33, 4, fill='#FFFFFF', outline=BRAND, width=1.4, tags='b_side')
@@ -1732,7 +1808,7 @@ class BusinessVoice(tk.Tk):
         for i, hh in enumerate([6, 13, 9, 15, 7]):
             xx = 66 + i * 3
             c.create_line(xx, 23 - hh / 2, xx, 23 + hh / 2,
-                          fill='#E6EEF8', width=2, tags='titlebar')
+                          fill=_sk('#E6EEF8'), width=2, tags='titlebar')
         c.create_text(88, 23, text='语音录入', anchor='w', fill='#FFFFFF',
                       font=(*FONT, 11, 'bold'), tags='titlebar')
         # 顶部通知栏（圆角弧框 + 内嵌 Canvas 文字平滑滚动）
@@ -1767,7 +1843,7 @@ class BusinessVoice(tk.Tk):
                                        fill=INK2, font=(*F_MONO, 9))
         for i, (ch, cmd) in enumerate([('−', self._minimize), ('□', self._toggle_max), ('×', self._on_close)]):
             x = W_ - 118 + i * 36
-            self._rrect(x, 12, x + 28, 34, 4, fill='#FDFEFF',
+            self._rrect(x, 12, x + 28, 34, 4, fill=_sk('#FDFEFF'),
                         outline='#EFDCD9' if i == 2 else LINE, tags=f'win{i}')
             c.create_text(x + 14, 23, text=ch, fill=ACCENT if i == 2 else INK3,
                           font=(*F_MONO, 11), tags=f'win{i}')
@@ -1935,7 +2011,7 @@ class BusinessVoice(tk.Tk):
         _bw = S(136)
         self.ids['btn_shadow'] = self._rrect(_bx1 - 2, 58, _bx1 + _bw + 2, 104, 8, fill='#E8EDF4', outline='')
         self.ids['btn'] = self._rrect(_bx1, 56, _bx1 + _bw, 98, 7, fill=BRAND, outline=BRAND)
-        self.ids['btn_ico'] = c.create_text(_bx1 + S(16), 77, text='●', fill='#BFD6F0',
+        self.ids['btn_ico'] = c.create_text(_bx1 + S(16), 77, text='●', fill=_sk('#BFD6F0'),
                                            font=(*FONT, 11, 'bold'))
         self.ids['btn_label'] = c.create_text(_bx1 + S(32), 77, anchor='w', text='开始说话',
                                              fill='#FFFFFF', font=(*FONT, 12, 'bold'))
@@ -1960,7 +2036,7 @@ class BusinessVoice(tk.Tk):
 
         # 复选框（靠主区右边；太窄就不画它了，省得和按钮打挤）
         if avail >= 640:
-            _c_col = BRAND if self.auto_copy else '#C7D0DC'
+            _c_col = BRAND if self.auto_copy else _sk('#C7D0DC')
             self.ids['chk'] = self._rrect(mx2 - 130, 70, mx2 - 114, 86, 4, fill=_c_col, outline=_c_col, tags='chk')
             self.ids['chktick'] = c.create_text(mx2 - 122, 78, text='✓' if self.auto_copy else '', fill='#FFFFFF',
                                                font=(*FONT, 10, 'bold'), tags='chk')
@@ -1973,7 +2049,7 @@ class BusinessVoice(tk.Tk):
 
     def _toggle_chk(self):
         self.auto_copy = not self.auto_copy
-        col = BRAND if self.auto_copy else '#C7D0DC'
+        col = BRAND if self.auto_copy else _sk('#C7D0DC')
         try:
             self.c.itemconfig(self.ids['chk'], fill=col, outline=col)
             self.c.itemconfig(self.ids['chktick'], text='✓' if self.auto_copy else '')
@@ -2076,9 +2152,9 @@ class BusinessVoice(tk.Tk):
         for i, line in enumerate(names):
             yy = 19 + i * 30
             t = cv.create_text(14, yy, anchor='w', text=self._short(line, 20),
-                               fill='#35435A', font=(*FONT, 10), tags=f'pop{i}')
+                               fill=_sk('#35435A'), font=(*FONT, 10), tags=f'pop{i}')
             cv.tag_bind(f'pop{i}', '<Enter>', lambda e, t=t, c=cv: c.itemconfig(t, fill=BRAND))
-            cv.tag_bind(f'pop{i}', '<Leave>', lambda e, t=t, c=cv: c.itemconfig(t, fill='#35435A'))
+            cv.tag_bind(f'pop{i}', '<Leave>', lambda e, t=t, c=cv: c.itemconfig(t, fill=_sk('#35435A')))
             cv.tag_bind(f'pop{i}', '<Button-1>', lambda e, n=i: pick(n))
         pop.bind('<Escape>', lambda e: self._close_popup())
         pop.bind('<FocusOut>', lambda e: self._close_popup())
@@ -2123,7 +2199,7 @@ class BusinessVoice(tk.Tk):
         self.ids['hud'] = c.create_text(x2 - 14, y1 + 19, anchor='e', text='● 已出字 · 就绪',
                                        fill=BRAND, font=(*FONT, 9))
         # 行号紧贴左边框（34px）
-        c.create_rectangle(x1 + 3, y1 + 37, x1 + 37, y2 - 39, fill='#FDFEFF', outline='')
+        c.create_rectangle(x1 + 3, y1 + 37, x1 + 37, y2 - 39, fill=_sk('#FDFEFF'), outline='')
         th = (y2 - 39) - (y1 + 37)
         nrows = max(4, th // 34)
         for i in range(1, nrows + 1):
@@ -2132,7 +2208,7 @@ class BusinessVoice(tk.Tk):
         # 多行文字框
         self.text = tk.Text(self.c, wrap='word', bd=0, highlightthickness=0,
                             bg='#FFFFFF', fg='#26334A', insertbackground=ACCENT,
-                            selectbackground='#DCE7F5', selectforeground=INK,
+                            selectbackground=_sk('#DCE7F5'), selectforeground=INK,
                             font=(*FONT, self.font_size), padx=6, pady=6,
                             spacing1=4, spacing2=5, spacing3=5, undo=True)
         self._text_win_w = max(100, x2 - (x1 + 38) - 20)
@@ -2154,14 +2230,14 @@ class BusinessVoice(tk.Tk):
         self.text.bind('<Button-2>', self._on_text_mid)
         # 面板脚 38px
         c.create_line(x1 + 1, y2 - 39, x2 - 1, y2 - 39, fill=SOFT)
-        c.create_rectangle(x1 + 1, y2 - 38, x2 - 1, y2 - 1, fill='#FDFEFF', outline='')
+        c.create_rectangle(x1 + 1, y2 - 38, x2 - 1, y2 - 1, fill=_sk('#FDFEFF'), outline='')
         heights = [4,6,9,5,11,14,8,5,10,16,12,7,4,10,15,18,12,7,5,13,17,10,6,4,9,14,
                    16,8,5,11,14,7,4,10,12,6]
         for i in range(56):
             hh = heights[i % len(heights)]
             xx = x1 + 20 + i * 5
             self.wave.append(c.create_rectangle(xx, y2 - 12 - hh, xx + 2, y2 - 12,
-                                               fill='#AFC0D4', outline=''))
+                                               fill=_sk('#AFC0D4'), outline=''))
         self.ids['stats'] = c.create_text(x2 - 8, y2 - 19, anchor='e',
                                          text='字数 0',
                                          fill=INK3, font=(*F_MONO, 9))
@@ -2216,7 +2292,7 @@ class BusinessVoice(tk.Tk):
         py2 = self.H - 54
         self._rrect(x1, 112, x2, py2, 10, fill='#FFFFFF', outline=LINE)
         c.create_line(x1 + 10, 113, x2 - 10, 113, fill='#FFFFFF')
-        c.create_rectangle(x1 + 1, 114, x2 - 1, 148, fill='#FDFEFF', outline='')
+        c.create_rectangle(x1 + 1, 114, x2 - 1, 148, fill=_sk('#FDFEFF'), outline='')
         c.create_line(x1 + 1, 148, x2 - 1, 148, fill=SOFT)
         c.create_line(x1 + 20, 124, x1 + 20, 138, fill=BRAND, width=3)
         c.create_text(x1 + 30, 131, anchor='w', text='对话记录', fill=INK,
@@ -2269,7 +2345,7 @@ class BusinessVoice(tk.Tk):
                         outline='#C9D8EC' if on else '', tags=tags)
             c.create_text(x1 + 20, y + 14, anchor='w',
                           text=self._short(self._conv_title(conv), 14),
-                          fill=BRAND if on else '#35435A',
+                          fill=BRAND if on else _sk('#35435A'),
                           font=(*FONT, 9, 'bold' if on else 'normal'), tags=tags)
             meta = (conv.get("时间") or "")[-11:] + f' · {len(conv.get("内容") or "")} 字'
             c.create_text(x1 + 20, y + 30, anchor='w', text=meta, fill=INK3,
@@ -2447,7 +2523,7 @@ class BusinessVoice(tk.Tk):
             pts = self._round_path(1, 1, bw - 1, bh - 1, 7, seg=6)
             poly = cv.create_polygon([v for p in pts for v in p], fill=fill, outline=fill, tags='b')
             cv._tid = cv.create_text(bw / 2, bh / 2, text=text, fill=fg, font=(*FONT, 9), tags='b')
-            lite = '#4E7099' if primary else '#DCE7F5'
+            lite = _sk('#4E7099') if primary else _sk('#DCE7F5')
 
             def _restore():
                 try:
@@ -2624,7 +2700,7 @@ class BusinessVoice(tk.Tk):
         self.c.itemconfig(self.ids['topline'], fill=accent)
         c.itemconfig(self.ids['btn'], fill=accent, outline=accent)
         c.itemconfig(self.ids['btn_ico'], text='■' if rec else '●',
-                     fill='#FFE1DE' if rec else '#BFD6F0')
+                     fill='#FFE1DE' if rec else _sk('#BFD6F0'))
         c.itemconfig(self.ids['btn_label'], text='说完了，停' if rec else '开始说话')
         c.itemconfig(self.ids['sys'], text='RECORDING' if rec else 'READY',
                      fill='#A34A43' if rec else INK2)
@@ -3658,7 +3734,7 @@ class BusinessVoice(tk.Tk):
                 pass
         else:
             for it in self.wave:
-                self.c.itemconfig(it, fill='#AFC0D4')
+                self.c.itemconfig(it, fill=_sk('#AFC0D4'))
         self.after(140, self._tick)
 
     def _on_close(self):
