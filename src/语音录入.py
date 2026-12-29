@@ -62,7 +62,7 @@ DICT_PATH = os.path.join(BASE_DIR, "词库_纠错.json")
 CONVOS_PATH = os.path.join(BASE_DIR, "对话记录.json")   # 对话记录（发送时落盘）
 DRAFT_PATH = os.path.join(BASE_DIR, "草稿.txt")         # 当前输入框自动保存的草稿（意外中断保护）
 AUTO_DICT_PATH = os.path.join(BASE_DIR, "词库_自动记住.json")   # 「改一次就记住」的流水（时间/改前/改后）
-VERSION = "0.1.21"
+VERSION = "0.1.22"
 SR = 16000
 LANG_OPTIONS = [("zh", "中文"), ("en", "English"), ("auto", "自动"), ("ja", "日本語"), ("ko", "한국어"), ("yue", "粤语")]
 _LANG_CODE = "zh"
@@ -1467,8 +1467,8 @@ class BusinessVoice(tk.Tk):
 
     # ---- 粉彩皮肤专用：立体（投影/高光/内阴影）----
     # ---- 粉彩皮肤：用 PIL 画「真高斯投影」的卡片/按钮（贴 RGBA 图片，Q 版立体）----
-    def _pil_card_img(self, w, h, r=22, blur=16, dy=8, fill=(255, 253, 250), alpha=78,
-                      shade=(190, 150, 205)):
+    def _pil_card_img(self, w, h, r=22, blur=16, dy=8, fill=(255, 253, 250), alpha=64,
+                      shade=(203, 168, 216)):
         """返回 PIL RGBA 图（w/blur 边距已算在内）：圆角卡片 + 真高斯投影 + 顶部高光 + 底部内阴影"""
         if not _HAS_PIL:
             return None
@@ -1487,18 +1487,28 @@ class BusinessVoice(tk.Tk):
         body = _PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
         bx0, by0 = pad * S, pad * S
         bx1, by1 = bx0 + w * S, by0 + h * S
-        _PILDraw.Draw(body).rounded_rectangle([bx0, by0, bx1, by1], radius=r * S, fill=fill + (255,))
+        # 本体：垂直渐变（顶 纯白 → 底 极浅紫），让卡片有"受光"
+        g_top = (255, 255, 255)
+        g_bot = (250, 243, 253)
+        _b = _PILDraw.Draw(body)
+        for i in range(h * S):
+            t = i / float(max(1, h * S - 1))
+            col = tuple(int(g_top[j] + (g_bot[j] - g_top[j]) * t) for j in range(3)) + (255,)
+            _b.line([(bx0, by0 + i), (bx1, by0 + i)], fill=col)
+        m0 = _PILImage.new("L", (W, H), 0)
+        _PILDraw.Draw(m0).rounded_rectangle([bx0, by0, bx1, by1], radius=r * S, fill=255)
+        body.putalpha(m0)
         # 内渐变：顶部白高光 → 中部透明 → 底部淡紫内阴影
         grad = _PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
         gd = _PILDraw.Draw(grad)
         hh = h * S
         for i in range(hh):
             t = i / float(hh)
-            if t < 0.30:
-                a = int(78 * (1 - t / 0.30))
+            if t < 0.26:
+                a = int(56 * (1 - t / 0.26))
                 gd.line([(bx0, by0 + i), (bx1, by0 + i)], fill=(255, 255, 255, a))
-            elif t > 0.82:
-                a = int(52 * ((t - 0.82) / 0.18))
+            elif t > 0.84:
+                a = int(40 * ((t - 0.84) / 0.16))
                 gd.line([(bx0, by0 + i), (bx1, by0 + i)], fill=(176, 148, 208, a))
         mask = _PILImage.new("L", (W, H), 0)
         _PILDraw.Draw(mask).rounded_rectangle([bx0, by0, bx1, by1], radius=r * S, fill=255)
@@ -1508,7 +1518,7 @@ class BusinessVoice(tk.Tk):
         # 描边
         edge = _PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
         _PILDraw.Draw(edge).rounded_rectangle([bx0, by0, bx1, by1], radius=r * S,
-                                              outline=(236, 222, 244, 255), width=S)
+                                              outline=(243, 233, 249, 255), width=S)
         body.alpha_composite(edge)
         img.alpha_composite(body)
         return img.resize((W // S, H // S), _PILImage.LANCZOS)
@@ -1525,15 +1535,15 @@ class BusinessVoice(tk.Tk):
         x1, y1 = x0 + w * S, y0 + h * S
         # 投影
         sh = _PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
-        _PILDraw.Draw(sh).rounded_rectangle([x0, y0, x1, y1], radius=r * S, fill=(150, 110, 185, 72 if prim else 58))
+        _PILDraw.Draw(sh).rounded_rectangle([x0, y0, x1, y1], radius=r * S, fill=(163, 126, 196, 56 if prim else 48))
         sh = sh.filter(_PILFilter.GaussianBlur(blur * S / 2.2))
         img.alpha_composite(sh)
         # 本体：垂直渐变
         body = _PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
         bx0, by0 = pad * S, pad * S
         bx1, by1 = bx0 + w * S, by0 + h * S
-        top = tuple(min(255, int(c + (255 - c) * (0.20 if prim else 0.0))) for c in base)
-        bot = tuple(max(0, int(c * (0.90 if prim else 0.97))) for c in base)
+        top = tuple(min(255, int(c + (255 - c) * (0.11 if prim else 0.0))) for c in base)
+        bot = tuple(max(0, int(c * (0.94 if prim else 0.98))) for c in base)
         gd = _PILDraw.Draw(body)
         hh = h * S
         for i in range(hh):
@@ -1547,7 +1557,7 @@ class BusinessVoice(tk.Tk):
         # 顶边高光（1px 亮线）
         hi = _PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
         _PILDraw.Draw(hi).rounded_rectangle([bx0 + S, by0 + S, bx1 - S, by1 - S], radius=(r - 1) * S,
-                                            outline=(255, 255, 255, 80 if prim else 230), width=S)
+                                            outline=(255, 255, 255, 52 if prim else 240), width=S)
         body.alpha_composite(hi)
         img.alpha_composite(body)
         return img.resize((W // S, H // S), _PILImage.LANCZOS)
@@ -1570,7 +1580,7 @@ class BusinessVoice(tk.Tk):
     def _charm_card(self, x1, y1, x2, y2, r=10, fill='#FFFCF9', outline=None, tags=(), depth=6):
         """立体卡片（PIL 真高斯投影版）；PIL 不可用就退回旧的多边形版"""
         w, h = int(x2 - x1), int(y2 - y1)
-        img = self._pil_card_img(w, h, r=16, blur=18, dy=10) if _HAS_PIL else None
+        img = self._pil_card_img(w, h, r=16, blur=22, dy=11) if _HAS_PIL else None
         if img is None:
             # 无 PIL → 简单圆角卡片（不画假阴影）
             return self._rrect(x1, y1, x2, y2, r, fill=fill, outline='#F0E2F6', tags=tuple(tags))
@@ -1647,6 +1657,31 @@ class BusinessVoice(tk.Tk):
     # ---------- 纸面背景 ----------
     def _paper(self):
         W_, H_ = self.W, self.H
+        if SKIN == 'charm' and _HAS_PIL:
+            # 粉彩皮肤：用 PIL 画真渐变（24 条色带有色阶线，这里一次成图，过渡顺滑）
+            try:
+                w, h = max(2, int(W_)), max(2, int(H_))
+                img = _PILImage.new("RGB", (w, h))
+                gd = _PILDraw.Draw(img)
+                tp = tuple(int(SK_BG_TOP[i:i + 2], 16) for i in (1, 3, 5))
+                mp = tuple(int(SK_BG_MID[i:i + 2], 16) for i in (1, 3, 5))
+                bt = tuple(int(SK_BG_BOT[i:i + 2], 16) for i in (1, 3, 5))
+                for i in range(h):
+                    k = i / float(h - 1)
+                    if k < 0.5:
+                        a, bq, t = tp, mp, k * 2
+                    else:
+                        a, bq, t = mp, bt, (k - 0.5) * 2
+                    col = tuple(int(a[j] + (bq[j] - a[j]) * t) for j in range(3))
+                    gd.line([(0, i), (w, i)], fill=col)
+                ph = _PILImageTk.PhotoImage(img)
+                if not hasattr(self, '_pil_refs'):
+                    self._pil_refs = []
+                self._pil_refs.append(ph)
+                self.c.create_image(0, 0, anchor="nw", image=ph)
+                return
+            except Exception:
+                pass
         if SKIN == 'charm':
             # 粉彩皮肤：桃橙 → 蜜桃粉 → 淡薰衣草紫（横向+纵向都带一点，跟图标一样柔）
             bands = 24
