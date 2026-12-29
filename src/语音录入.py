@@ -27,6 +27,7 @@ import urllib.request
 import numpy as np
 import tkinter as tk
 import tkinter.font as tkfont
+import tkinter.messagebox as messagebox
 
 # 显卡加速：把 pip 装的 nvidia-* 运行库 DLL 目录加进搜索路径（缺了会退回 CPU）
 try:
@@ -55,7 +56,7 @@ DICT_PATH = os.path.join(BASE_DIR, "词库_纠错.json")
 CONVOS_PATH = os.path.join(BASE_DIR, "对话记录.json")   # 对话记录（发送时落盘）
 DRAFT_PATH = os.path.join(BASE_DIR, "草稿.txt")         # 当前输入框自动保存的草稿（意外中断保护）
 AUTO_DICT_PATH = os.path.join(BASE_DIR, "词库_自动记住.json")   # 「改一次就记住」的流水（时间/改前/改后）
-VERSION = "0.1.14"
+VERSION = "0.1.15"
 SR = 16000
 LANG_OPTIONS = [("zh", "中文"), ("en", "English"), ("auto", "自动"), ("ja", "日本語"), ("ko", "한국어"), ("yue", "粤语")]
 _LANG_CODE = "zh"
@@ -2273,7 +2274,16 @@ class BusinessVoice(tk.Tk):
             meta = (conv.get("时间") or "")[-11:] + f' · {len(conv.get("内容") or "")} 字'
             c.create_text(x1 + 20, y + 30, anchor='w', text=meta, fill=INK3,
                           font=(*F_MONO, 8), tags=tags)
+            # ✕ 删除这条对话记录（只挂自己的 tag，不叠 conv 的点击）
+            dtag = f'del{cid}'
+            cx = x2 - 20
+            c.create_text(cx, y + 20, text='✕', fill='#C9D3E0', font=(*FONT, 9, 'bold'),
+                          tags=('convdel', dtag))
+            c.tag_bind(dtag, '<Button-1>', lambda e, k=cid: self._ask_del_conv(k))
             c.tag_bind(f'conv{cid}', '<Button-1>', lambda e, k=cid: self._open_conv(k))
+            # ✕ 悬停变红（只是视觉提示）
+            c.tag_bind(dtag, '<Enter>', lambda e, t=dtag: c.itemconfig(t, fill='#E0573E'))
+            c.tag_bind(dtag, '<Leave>', lambda e, t=dtag: c.itemconfig(t, fill='#C9D3E0'))
         try:
             c.itemconfig(self.ids['convcount'], text=f'{n} 条')
             c.itemconfig(self.ids['pageno'], text=f'{self.cur_page + 1}/{pages}')
@@ -2368,6 +2378,37 @@ class BusinessVoice(tk.Tk):
         self._refresh_convlist()
         save_convos(self.convos, self.cur_id)
         self._status(f"已打开第 {cid} 条对话")
+
+    def _ask_del_conv(self, cid):
+        """点 ✕ → 问一句「删除这条对话记录？」→ 确认才删"""
+        conv = next((c for c in self.convos if c.get("id") == cid), None)
+        if conv is None:
+            return
+        title = self._conv_title(conv)
+        try:
+            ok = messagebox.askyesno("删除对话记录", f"删除这条对话记录？\n\n「{self._short(title, 20)}」",
+                                    parent=self)
+        except Exception:
+            ok = False
+        if not ok:
+            return
+        self._delete_conv(cid)
+
+    def _delete_conv(self, cid):
+        """从对话记录里删掉一条；删的是当前条 → 清空文本框、cur_id 置 None"""
+        try:
+            self.convos = [c for c in self.convos if int(c.get("id") or 0) != int(cid)]
+            if self.cur_id == cid:
+                self.cur_id = None
+                self.text.delete('1.0', 'end')
+                self._sync_prev_text()
+                self._draft_clear()
+                self._update_stats()
+            save_convos(self.convos, self.cur_id)
+            self._refresh_convlist()
+            self._status("已删除对话记录第 %s 条" % cid, BRAND)
+        except Exception:
+            pass
 
     # ---------- 意见反馈 ----------
     def _feedback(self):
@@ -3505,10 +3546,16 @@ class BusinessVoice(tk.Tk):
                         highlightthickness=1, highlightbackground=LINE, bd=0, activestyle='none')
         lb.pack(fill='both', expand=True, padx=10, pady=8)
 
-        def refresh():
+        def refresh(to_bottom=True):
             lb.delete(0, 'end')
             for a, b in self.rules:
                 lb.insert('end', f'{a}   →   {b}')
+            if to_bottom:
+                try:
+                    lb.see('end')              # 最新加的在最下面 → 打开就滚到底
+                    lb.yview_moveto(1.0)
+                except Exception:
+                    pass
 
         # 「改一次就记住」开关（默认开）
         _chk_row = tk.Frame(win, bg='#FFFFFF', padx=10, pady=2)
@@ -3530,6 +3577,8 @@ class BusinessVoice(tk.Tk):
         _cb.pack(side='left')
 
         refresh()
+        # 窗口刚映射时 Listbox 还没布局完，yview_moveto 可能不生效 → 空闲后再滚一次到最底
+        win.after(80, lambda: (lb.yview_moveto(1.0), lb.see("end")))
         row = tk.Frame(win, bg='#FFFFFF', padx=10, pady=4)
         row.pack(fill='x')
         e1 = tk.Entry(row, width=14, font=(*FONT, 11), bg='#F7F9FC', fg=INK, insertbackground=BRAND,
@@ -3564,10 +3613,20 @@ class BusinessVoice(tk.Tk):
         def delete():
             sel = lb.curselection()
             if sel:
-                self.rules.pop(sel[0])
+                i = sel[0]
+                self.rules.pop(i)
                 save_rules(self.rules)
                 set_btn()
-                refresh()
+                refresh(to_bottom=True)        # 删完回到底部（不跳最上面）
+                try:
+                    j = min(i, len(self.rules) - 1)
+                    if j >= 0:
+                        lb.selection_set(j)
+                        lb.activate(j)
+                        lb.see(j)
+                        lb.yview_moveto(1.0)
+                except Exception:
+                    pass
 
         tk.Button(row, text='添加', command=add, bg=BRAND, fg='#FFFFFF',
                   font=(*FONT, 10, 'bold'), relief='flat').pack(side='left', padx=6)
