@@ -28,6 +28,12 @@ import numpy as np
 import tkinter as tk
 import tkinter.font as tkfont
 import tkinter.messagebox as messagebox
+try:
+    from PIL import Image as _PILImage, ImageDraw as _PILDraw, ImageFilter as _PILFilter
+    from PIL import ImageTk as _PILImageTk
+    _HAS_PIL = True
+except Exception:
+    _HAS_PIL = False
 
 # 显卡加速：把 pip 装的 nvidia-* 运行库 DLL 目录加进搜索路径（缺了会退回 CPU）
 try:
@@ -56,7 +62,7 @@ DICT_PATH = os.path.join(BASE_DIR, "词库_纠错.json")
 CONVOS_PATH = os.path.join(BASE_DIR, "对话记录.json")   # 对话记录（发送时落盘）
 DRAFT_PATH = os.path.join(BASE_DIR, "草稿.txt")         # 当前输入框自动保存的草稿（意外中断保护）
 AUTO_DICT_PATH = os.path.join(BASE_DIR, "词库_自动记住.json")   # 「改一次就记住」的流水（时间/改前/改后）
-VERSION = "0.1.17"
+VERSION = "0.1.21"
 SR = 16000
 LANG_OPTIONS = [("zh", "中文"), ("en", "English"), ("auto", "自动"), ("ja", "日本語"), ("ko", "한국어"), ("yue", "粤语")]
 _LANG_CODE = "zh"
@@ -953,6 +959,16 @@ SK_BG_MID = '#FFD9E4'      # 中间蜜桃粉
 SK_BG_BOT = '#E7DAF8'      # 右下淡薰衣草紫
 SK_CARD   = '#FFFCF9'      # 米白卡片
 SK_LINE   = '#F1E4F3'
+def _mix(c1, c2, k):
+    """两色线性混合：k=0 → c1，k=1 → c2（'#RRGGBB'）"""
+    try:
+        a = tuple(int(c1[i:i + 2], 16) for i in (1, 3, 5))
+        b = tuple(int(c2[i:i + 2], 16) for i in (1, 3, 5))
+        return '#%02x%02x%02x' % tuple(int(a[j] + (b[j] - a[j]) * k) for j in range(3))
+    except Exception:
+        return c1
+
+
 def _sk(orig):
     """charm 皮肤下把原版硬编码的冷蓝灰色换成粉彩系；原版直接返回原色"""
     if SKIN != 'charm':
@@ -976,8 +992,8 @@ def _sk(orig):
 if SKIN == 'charm':
     INK      = '#3B2E4D'   # 深李子色（代替墨蓝）
     INK2     = '#6E5E82'
-    INK3     = '#A794BC'
-    INK4     = '#C6B5D8'
+    INK3     = '#93809F'
+    INK4     = '#B7A4C8'
     LINE     = '#EFE2F2'
     SOFT     = '#F7ECF7'
     BRAND    = '#9A72D8'   # 淡薰衣草紫（主色）
@@ -1449,8 +1465,145 @@ class BusinessVoice(tk.Tk):
         return self.c.create_polygon([v for p in self._round_path(x1, y1, x2, y2, r)
                                      for v in p], **kw)
 
+    # ---- 粉彩皮肤专用：立体（投影/高光/内阴影）----
+    # ---- 粉彩皮肤：用 PIL 画「真高斯投影」的卡片/按钮（贴 RGBA 图片，Q 版立体）----
+    def _pil_card_img(self, w, h, r=22, blur=16, dy=8, fill=(255, 253, 250), alpha=78,
+                      shade=(190, 150, 205)):
+        """返回 PIL RGBA 图（w/blur 边距已算在内）：圆角卡片 + 真高斯投影 + 顶部高光 + 底部内阴影"""
+        if not _HAS_PIL:
+            return None
+        S = 2
+        pad = blur * 2
+        W, H = (w + pad * 2) * S, (h + pad + dy + pad) * S
+        img = _PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
+        # 投影
+        sh = _PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
+        x0, y0 = pad * S, (pad + dy) * S
+        x1, y1 = x0 + w * S, y0 + h * S
+        _PILDraw.Draw(sh).rounded_rectangle([x0, y0, x1, y1], radius=r * S, fill=shade + (alpha,))
+        sh = sh.filter(_PILFilter.GaussianBlur(blur * S / 1.7))
+        img.alpha_composite(sh)
+        # 卡片本体
+        body = _PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
+        bx0, by0 = pad * S, pad * S
+        bx1, by1 = bx0 + w * S, by0 + h * S
+        _PILDraw.Draw(body).rounded_rectangle([bx0, by0, bx1, by1], radius=r * S, fill=fill + (255,))
+        # 内渐变：顶部白高光 → 中部透明 → 底部淡紫内阴影
+        grad = _PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
+        gd = _PILDraw.Draw(grad)
+        hh = h * S
+        for i in range(hh):
+            t = i / float(hh)
+            if t < 0.30:
+                a = int(78 * (1 - t / 0.30))
+                gd.line([(bx0, by0 + i), (bx1, by0 + i)], fill=(255, 255, 255, a))
+            elif t > 0.82:
+                a = int(52 * ((t - 0.82) / 0.18))
+                gd.line([(bx0, by0 + i), (bx1, by0 + i)], fill=(176, 148, 208, a))
+        mask = _PILImage.new("L", (W, H), 0)
+        _PILDraw.Draw(mask).rounded_rectangle([bx0, by0, bx1, by1], radius=r * S, fill=255)
+        ga = _PILImage.composite(grad.getchannel("A"), _PILImage.new("L", (W, H), 0), mask)
+        grad.putalpha(ga)
+        body.alpha_composite(grad)
+        # 描边
+        edge = _PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
+        _PILDraw.Draw(edge).rounded_rectangle([bx0, by0, bx1, by1], radius=r * S,
+                                              outline=(236, 222, 244, 255), width=S)
+        body.alpha_composite(edge)
+        img.alpha_composite(body)
+        return img.resize((W // S, H // S), _PILImage.LANCZOS)
+
+    def _pil_btn_img(self, w, h, r=14, blur=8, dy=4, base=(154, 114, 216), prim=True):
+        """立体按钮图：投影 + 上亮下暗渐变 + 顶边高光 + 底边暗线"""
+        if not _HAS_PIL:
+            return None
+        S = 2
+        pad = blur * 2
+        W, H = (w + pad * 2) * S, (h + pad + dy + pad) * S
+        img = _PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
+        x0, y0 = pad * S, (pad + dy) * S
+        x1, y1 = x0 + w * S, y0 + h * S
+        # 投影
+        sh = _PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
+        _PILDraw.Draw(sh).rounded_rectangle([x0, y0, x1, y1], radius=r * S, fill=(150, 110, 185, 72 if prim else 58))
+        sh = sh.filter(_PILFilter.GaussianBlur(blur * S / 2.2))
+        img.alpha_composite(sh)
+        # 本体：垂直渐变
+        body = _PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
+        bx0, by0 = pad * S, pad * S
+        bx1, by1 = bx0 + w * S, by0 + h * S
+        top = tuple(min(255, int(c + (255 - c) * (0.20 if prim else 0.0))) for c in base)
+        bot = tuple(max(0, int(c * (0.90 if prim else 0.97))) for c in base)
+        gd = _PILDraw.Draw(body)
+        hh = h * S
+        for i in range(hh):
+            t = i / float(hh)
+            col = tuple(int(top[j] + (bot[j] - top[j]) * t) for j in range(3)) + (255,)
+            gd.line([(bx0, by0 + i), (bx1, by0 + i)], fill=col)
+        # 圆角遮罩
+        m = _PILImage.new("L", (W, H), 0)
+        _PILDraw.Draw(m).rounded_rectangle([bx0, by0, bx1, by1], radius=r * S, fill=255)
+        body.putalpha(m)
+        # 顶边高光（1px 亮线）
+        hi = _PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
+        _PILDraw.Draw(hi).rounded_rectangle([bx0 + S, by0 + S, bx1 - S, by1 - S], radius=(r - 1) * S,
+                                            outline=(255, 255, 255, 80 if prim else 230), width=S)
+        body.alpha_composite(hi)
+        img.alpha_composite(body)
+        return img.resize((W // S, H // S), _PILImage.LANCZOS)
+
+    def _charm_put(self, pilimg, w, h, x1, y1, r, tags=()):
+        """把 PIL 图贴到 canvas（左上角对齐 x1,y1；图片自带 pad 边距 → 用 x1-pad 放）"""
+        if pilimg is None:
+            return None
+        try:
+            pad = pilimg.width - w
+            pad = max(0, pad // 2)
+            ph = _PILImageTk.PhotoImage(pilimg)
+            if not hasattr(self, '_pil_refs'):
+                self._pil_refs = []
+            self._pil_refs.append(ph)
+            return self.c.create_image(x1 - pad, y1 - pad, anchor="nw", image=ph, tags=tuple(tags))
+        except Exception:
+            return None
+
+    def _charm_card(self, x1, y1, x2, y2, r=10, fill='#FFFCF9', outline=None, tags=(), depth=6):
+        """立体卡片（PIL 真高斯投影版）；PIL 不可用就退回旧的多边形版"""
+        w, h = int(x2 - x1), int(y2 - y1)
+        img = self._pil_card_img(w, h, r=16, blur=18, dy=10) if _HAS_PIL else None
+        if img is None:
+            # 无 PIL → 简单圆角卡片（不画假阴影）
+            return self._rrect(x1, y1, x2, y2, r, fill=fill, outline='#F0E2F6', tags=tuple(tags))
+        self._charm_put(img, w, h, x1, y1, r, tags=tags)
+
+    def _charm_btn(self, tag, x1, y1, x2, y2, label, kind='tool', cmd=None, r=8):
+        """立体按钮（PIL 版）"""
+        prim = (kind == 'primary')
+        w, h = int(x2 - x1), int(y2 - y1)
+        base = (154, 114, 216) if prim else (255, 252, 255)
+        img = self._pil_btn_img(w, h, r=max(8, h // 2 - 2), blur=8, dy=4, base=base, prim=prim) if _HAS_PIL else None
+        if img is not None:
+            self._charm_put(img, w, h, x1, y1, r, tags=(tag,))
+        else:
+            self._rrect(x1, y1, x2, y2, r, fill=_mix('#%02x%02x%02x' % base, '#FFFFFF', 0.2), outline='', tags=tag)
+        fg = '#FFFFFF' if prim else _sk('#35435A')
+        t = self.c.create_text((x1 + x2) / 2, (y1 + y2) / 2 + 1, text=label,
+                               fill=fg, font=(*FONT, 10 if prim else 9, 'bold' if prim else 'normal'), tags=tag)
+        if not hasattr(self, '_btn_base'):
+            self._btn_base = {}
+        self._btn_base[tag] = BRAND if prim else '#FFFDFB'
+
+        def _go(e, _c=cmd, _t=tag):
+            self._flash_btn(_t)
+            if _c:
+                _c()
+        self.c.tag_bind(tag, '<Button-1>', _go)
+        return t
+
     def _button(self, tag, x1, y1, x2, y2, label, kind='tool', cmd=None, r=7):
         """圆角按钮：极淡阴影线 + 细边 + 白渐变近似 + 文字"""
+        if SKIN == 'charm':
+            return self._charm_btn(tag, x1, y1, x2, y2, label, kind, cmd, r=max(r, 9))
         edge = BRAND if kind == 'primary' else LINE
         fill = BRAND if kind == 'primary' else '#FCFDFE'
         fg = '#FFFFFF' if kind == 'primary' else _sk('#35435A')
@@ -2181,11 +2334,14 @@ class BusinessVoice(tk.Tk):
         c = self.c
         x1, x2 = self.sidew + 20, self.W - 20
         y1, y2 = 112, self.H - 70
-        # 三层极淡投影
-        for i, col in enumerate(['#EFF2F6', '#F2F4F8', '#F6F8FA']):
-            self._rrect(x1 + 1, y1 + i + 2, x2 + 1, y2 + i + 2, 10, fill='', outline=col)
-        self._rrect(x1, y1, x2, y2, 10, fill='#FFFFFF', outline=LINE)
-        c.create_line(x1 + 10, y1 + 1, x2 - 10, y1 + 1, fill='#FFFFFF')
+        if SKIN == 'charm':
+            self._charm_card(x1, y1, x2, y2, 14, fill='#FFFCF9')
+        else:
+            # 三层极淡投影
+            for i, col in enumerate(['#EFF2F6', '#F2F4F8', '#F6F8FA']):
+                self._rrect(x1 + 1, y1 + i + 2, x2 + 1, y2 + i + 2, 10, fill='', outline=col)
+            self._rrect(x1, y1, x2, y2, 10, fill='#FFFFFF', outline=LINE)
+            c.create_line(x1 + 10, y1 + 1, x2 - 10, y1 + 1, fill='#FFFFFF')
         # 左侧竖条：以前是蓝色强调线（老板嫌“左边比右边多一条边”）→ 改成跟边框同色同宽，看不出多一条
         self.ids['spine'] = c.create_line(x1, y1 + 10, x1, y2 - 10, fill=LINE,
                                           width=1.0, capstyle='butt')
@@ -2290,8 +2446,11 @@ class BusinessVoice(tk.Tk):
         c.tag_bind('combo', '<Button-1>', lambda e: self._show_devices())
         # 面板：底边往上留出「意见与建议」外框的位置
         py2 = self.H - 54
-        self._rrect(x1, 112, x2, py2, 10, fill='#FFFFFF', outline=LINE)
-        c.create_line(x1 + 10, 113, x2 - 10, 113, fill='#FFFFFF')
+        if SKIN == 'charm':
+            self._charm_card(x1, 112, x2, py2, 14, fill='#FFFCF9')
+        else:
+            self._rrect(x1, 112, x2, py2, 10, fill='#FFFFFF', outline=LINE)
+            c.create_line(x1 + 10, 113, x2 - 10, 113, fill='#FFFFFF')
         c.create_rectangle(x1 + 1, 114, x2 - 1, 148, fill=_sk('#FDFEFF'), outline='')
         c.create_line(x1 + 1, 148, x2 - 1, 148, fill=SOFT)
         c.create_line(x1 + 20, 124, x1 + 20, 138, fill=BRAND, width=3)
@@ -2308,7 +2467,10 @@ class BusinessVoice(tk.Tk):
         self._page_size = max(1, (fy - 6 - 154) // 44)
         # 「意见与建议」：在对话记录框外面（下面），外面套一个跟对话记录框同宽的框（高度同“复制全部”）
         oy1, oy2 = self.H - 46, self.H - 10
-        self._rrect(x1, oy1, x2, oy2, 10, fill='#FFFFFF', outline=LINE)
+        if SKIN == 'charm':
+            self._charm_card(x1, oy1, x2, oy2, 14, fill='#FFFCF9', depth=4)
+        else:
+            self._rrect(x1, oy1, x2, oy2, 10, fill='#FFFFFF', outline=LINE)
         self._button('b_fb', x1 + 4, oy1 + 3, x2 - 4, oy2 - 3, '意见与建议', 'primary', self._feedback)
         self._refresh_convlist()
 
